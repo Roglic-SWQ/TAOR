@@ -60,10 +60,10 @@ def test_runtime_routes_local_qwen_and_explicit_gpt_override(monkeypatch, tmp_pa
     assert runtime.base_url == components[0].config.base_url
     assert runtime.pipeline.text_generator.max_concurrency == (5 if gpt_override else 3)
     relation_planner = runtime.pipeline.relation_planner
-    assert relation_planner.config.model_name == ("gpt-4o-mini" if gpt_override else "Qwen/Qwen2-VL-7B-Instruct")
+    assert relation_planner.config.model_name == ("gpt-6-luna" if gpt_override else "Qwen/Qwen2-VL-7B-Instruct")
     assert relation_planner.config.base_url == ("https://gpt.example.test/v1" if gpt_override else "http://127.0.0.1:12345/v1")
     assert relation_planner.config.api_key == ("project-gpt-key" if gpt_override else "EMPTY")
-    assert relation_planner.planner_name == ("gpt4omini-global-relation-planner" if gpt_override else "qwen-local-global-relation-planner")
+    assert relation_planner.planner_name == ("openai-compatible-global-relation-planner" if gpt_override else "qwen-local-global-relation-planner")
     assert runtime.pipeline.evidence_reranker is reranker
     planner_name = "gpt4omini-stage-semantic-planner" if gpt_override else "qwen-local-stage-semantic-planner"
     assert runtime.pipeline.semantic_planner.planner_name == planner_name
@@ -166,4 +166,5 @@ def test_launchers_route_stage_models(tmp_path, size, explicit_credentials, gpt_
     qwen_route = ["Qwen/Qwen2-VL-7B-Instruct", "http://127.0.0.1:12345/v1", "EMPTY"]
     for flag in ("--model-config", "--stage1-model-config"):
         assert routing[flag] == (gpt_route if gpt_override else qwen_route)
-    assert routing["--stage2-model-config"] == (gpt_route if gpt_override else qwen_route)
+    gpt_stage2_route = ["gpt-6-luna", *gpt_route[1:]]
+    assert routing["--stage2-model-config"] == (gpt_stage2_route if gpt_override else qwen_route)

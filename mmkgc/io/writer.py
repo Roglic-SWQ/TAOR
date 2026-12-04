@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
+
 import json
 import re
 from collections import Counter
@@ -300,12 +302,14 @@ def _compact_stage1_modeling(payload: dict[str, Any]) -> dict[str, Any]:
             "evidence_catalog": payload["evidence_catalog"],
             "modality_state": v3["modality_state"],
             **({"relevance_selection": payload["relevance_selection"]} if "relevance_selection" in payload else {}),
-            **{key: payload[key] for key in ("image_modeling", "media_modeling", "source_inputs") if key in payload},
+            **{key: payload[key] for key in ("image_modeling", "media_modeling", "source_inputs", "source_extraction", "image_fact_audit") if key in payload},
             **({"evidence_selection": v3["evidence_selection"]} if "evidence_selection" in v3 else {}),
         }
     explicit_v3 = payload.get("stage1_v3")
     if isinstance(explicit_v3, dict):
         compact = dict(explicit_v3)
+        if 'source_extraction' in payload:
+            compact['source_extraction'] = payload['source_extraction']
         if payload.get("schema_version") == "qwen_grounded_knowledge_v1":
             compact["relation_facts"] = payload.get("relation_facts", [])
             compact["evidence_catalog"] = payload.get("evidence_catalog", [])
@@ -445,7 +449,11 @@ def _compact_stage2_selection(payload: dict[str, Any]) -> dict[str, Any]:
         return {"schema_version": payload["schema_version"], "status": payload["status"],
                 "target_modalities": list(payload["target_modality"]),
                 "max_selected_facts": payload["max_selected_facts"],
-                "selected_fact_ids": list(payload["selected_fact_ids"])}
+                "selected_fact_ids": list(payload["selected_fact_ids"]),
+                **({"selection_review": payload["selection_review"]}
+                   if "selection_review" in payload else {}),
+                **({"image_fact_selection": payload["image_fact_selection"]}
+                   if "image_fact_selection" in payload else {})}
     if payload.get("schema_version") in CANDIDATE_PLAN_SCHEMAS:
         return {
             "schema_version": payload["schema_version"], "status": payload["status"],
@@ -751,6 +759,19 @@ def _compact_stage3_candidate(item: Any) -> tuple[Any, list[str]]:
         compact["source_candidate_id"] = item.get("source_candidate_id")
     if item.get("verification_targets") is not None:
         compact["verification_targets"] = item["verification_targets"]
+    for key in ("reflection_kind", "expression_target", "image_text_edit", "image_text_verification"):
+        if key in item:
+            compact[key] = deepcopy(item[key])
+    if isinstance(item.get("metadata"), dict) and item["metadata"].get("presentation_policy"):
+        compact["presentation"] = {key: deepcopy(item["metadata"][key]) for key in (
+            "presentation_policy", "requested_rendering", "presentation_signature", "presentation_rewrites",
+            "image_description", "focus_plan", "image_candidate_kind", "prompt_source_candidate_id",
+            "seed_variant_index", "seed_variant_reason", "text_plan", "presentation_attempt_budget")
+            if key in item["metadata"]}
+        if item.get("target_modality") == "text":
+            for key in ("text_duplicate_check", "text_body_rewrites", "text_replans", "text_generation_mode"):
+                if key in item["metadata"]:
+                    compact["presentation"][key] = deepcopy(item["metadata"][key])
     if item.get("plan_schema_version") in CANDIDATE_PLAN_SCHEMAS:
         compact.update(plan_schema_version=item["plan_schema_version"],
                        source_fact_refs=list(item["source_fact_refs"]))
@@ -841,6 +862,10 @@ def _stage3_model_call_ref(item: dict[str, Any]) -> str | None:
 
 
 def _compact_stage4_ranking(payload: dict[str, Any]) -> dict[str, Any]:
+    if payload.get("evaluation_skipped") is True:
+        return {"ranking_status": "not_evaluated", "evaluation_skipped": True,
+                "reason": payload.get("reason"), "evaluated_text_candidate_count": 0,
+                "evaluated_image_candidate_count": 0}
     reference = payload.get("kg_aware_candidate_consistency_ranking")
     reference = reference if isinstance(reference, dict) else {}
     text_ranking = _compact_stage4_candidate_ranking(payload.get("text_ranking"), "text")
@@ -850,6 +875,9 @@ def _compact_stage4_ranking(payload: dict[str, Any]) -> dict[str, Any]:
         "ranking_status": payload.get("ranking_status"),
         "evaluation_failures": payload.get("evaluation_failures", []),
         "observation_version": payload.get("observation_version"),
+        "reflection_policy": payload.get("reflection_policy"),
+        **({key: payload[key] for key in ("evaluation_mode", "ranking_skipped", "score_semantics", "saved_best_candidate_id")
+            if key in payload}),
         "stage3_regeneration": payload.get("stage3_regeneration"),
         "target_modalities": _stage4_target_modalities(reference, text_ranking, image_ranking),
         "candidate_budget": reference.get("candidate_num") or payload.get("candidate_budget"),
@@ -933,7 +961,21 @@ def _compact_stage4_candidate(
         "candidate_id": candidate_id,
         "source_candidate_id": item.get("source_candidate_id"),
         "verification_targets": item.get("verification_targets"),
+        "repair_targets": item.get("repair_targets"),
+        "repair_outcomes": item.get("repair_outcomes"),
+        "repair_eligible": item.get("repair_eligible"),
+        **({key: item[key] for key in ("prior_selection_score", "score_semantics") if key in item}),
+        **({key: item[key] for key in ("reflection_kind", "expression_target", "expression_review",
+                                      "expression_outcomes", "expression_eligible", "expression_skip_reason")
+            if key in item}),
+        **({"text_repair_status": item["text_repair_status"]} if item.get("text_repair_status") else {}),
+        **({key: item[key] for key in ('repair_review_status', 'judge_comparison_review', 'judge_comparison')
+            if key in item}),
+        **({key: item[key] for key in ('image_reflection_review', 'image_reflection_comparison_required',
+                                      'repair_acceptance_scope', 'visual_repair_outcomes',
+                                      'image_text_edit', 'image_text_verification') if key in item}),
         "observation": item.get("observation"),
+        "judge_rubrics": item.get("judge_rubrics"),
         "candidate_ref": f"stage3:{candidate_id}" if candidate_id else None,
         "rank": rank,
         "target_modality": item.get("target_modality") or fallback_modality,

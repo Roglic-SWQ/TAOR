@@ -18,7 +18,15 @@ from mmkgc.adapters.qwen import QwenConfig
 from mmkgc.stages.candidate_planning import (
     PLAN_SCHEMA as CANDIDATE_PLAN_SCHEMA, candidate_plan_prompt, candidate_plan_schema,
     apply_candidate_plans, parse_candidate_response,
-    FACT_SELECTION_SCHEMA, fact_selection_prompt, fact_selection_schema, apply_fact_selection,
+    FACT_SELECTION_SCHEMA, FACT_SELECTION_PROMPT_VERSION,
+    fact_selection_prompt, fact_selection_schema, apply_fact_selection,
+)
+from mmkgc.adapters.fact_selection_repair import (
+    REPAIR_VERSION as FACT_SELECTION_REPAIR_VERSION, build_fact_selection_repair,
+)
+from mmkgc.adapters.fact_selection_review import (
+    REVIEW_VERSION as FACT_SELECTION_REVIEW_VERSION, FactSelectionReviewIncomplete,
+    apply_selection_review, selection_review_request, selection_review_trigger,
 )
 from mmkgc.adapters.qwen_stage2_repair import (
     REPAIR_VERSION as QWEN_REPAIR_VERSION, TASK_MARKER, merge_targeted_response, targeted_repair_tasks,
@@ -160,7 +168,7 @@ class OpenAICompatibleRelationPlanner:
     def _complete(self, messages: list[dict[str, str]], schema: dict[str, Any]) -> str:
         context = self._request_context.get() or {}
         event = context.get('event', {})
-        candidate_format = bool({'candidates', 'selected_fact_ids'} & schema.get('properties', {}).keys())
+        candidate_format = bool({'candidates', 'selected_fact_ids', 'fact_decisions'} & schema.get('properties', {}).keys())
         payload = {
             "model": self.config.model_name,
             "messages": (_qwen_planning_messages(messages, schema)
@@ -254,6 +262,7 @@ class OpenAICompatibleRelationPlanner:
                 call['transport_retries'] += 1
             event = {'local_request_id': uuid4().hex, 'contract_attempt': contract_attempt,
                      'network_attempt': attempt + 1, 'timeout_seconds': min(self.timeout_seconds, remaining),
+                     'request_kind': call.get('active_request_kind', 'selection'),
                      'started_at': datetime.now(timezone.utc).isoformat(timespec='seconds')}
             call['network_attempts'].append(event)
             token = self._request_context.set({'timeout': event['timeout_seconds'], 'event': event})
@@ -294,6 +303,44 @@ class OpenAICompatibleRelationPlanner:
                 event.setdefault('latency_ms', int((time.perf_counter() - tick) * 1000))
                 self._request_context.reset(token)
 
+    def _review_fact_selection(self, label, knowledge, response, trigger, call, deadline):
+        system, prompt, schema = selection_review_request(
+            label, knowledge, self.max_selected_facts, trigger)
+        review = {"review_version": FACT_SELECTION_REVIEW_VERSION, "trigger": trigger,
+                  "status": "in_progress", "system_prompt": system, "prompt": prompt,
+                  "original_selection": deepcopy(response)}
+        call["selection_review"] = review
+        call["selection_review_requests"] = 1
+        call["active_request_kind"] = "selection_review"
+        try:
+            raw = self._complete_with_retries(
+                [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+                schema, call, 1, deadline)
+            review["response_text"] = raw
+            if time.perf_counter() >= deadline:
+                raise TimeoutError("Stage 2 selection review exceeded the total time budget")
+            parsed = parse_candidate_response(raw)
+            result, explanation = apply_selection_review(label, knowledge, parsed, self.max_selected_facts)
+            selection = result["fine_grained_relation_selection"]
+            decision = {key: selection[key] for key in ("status", "selected_fact_ids")}
+            review.update(status="completed", decision=deepcopy(decision), **explanation)
+            result["fine_grained_relation_selection"]["selection_review"] = {
+                key: deepcopy(review[key]) for key in (
+                    "review_version", "trigger", "status", "reason", "rejected_facts", "fact_decisions")}
+            call.update(response_text=json.dumps(decision, ensure_ascii=False),
+                        selection_review_status="completed")
+            return result
+        except Exception as exc:
+            review.update(status="incomplete", error_type=type(exc).__name__, error_message=str(exc))
+            if isinstance(exc, RelationPlanValidationError):
+                review["validation_errors"] = deepcopy(exc.errors)
+            call["selection_review_status"] = "incomplete"
+            if isinstance(exc, FactSelectionReviewIncomplete):
+                raise
+            raise FactSelectionReviewIncomplete("Stage 2 selection review incomplete: " + str(exc)) from exc
+        finally:
+            call.pop("active_request_kind", None)
+
     def plan(self, record: Any, missing_mode: str, knowledge: dict[str, Any], candidate_budget: int) -> dict[str, Any]:
         if missing_mode not in {"text", "image"}:
             raise ValueError("missing_mode must be one of: text, image")
@@ -307,12 +354,18 @@ class OpenAICompatibleRelationPlanner:
             "stage": "stage2_selection", "provider": self.planner_name,
             "model_name": self.config.model_name, "prompt": prompt, "system_prompt": system,
             "prompt_version": self.prompt_version, "response_schema_version": self.selection_schema,
-            **({"max_selected_facts": self.max_selected_facts} if shared else {}),
+            **({"max_selected_facts": self.max_selected_facts,
+                "selection_prompt_version": FACT_SELECTION_PROMPT_VERSION,
+                "selection_repair_version": FACT_SELECTION_REPAIR_VERSION} if shared else {}),
             "ground_truth_used": False, "network_attempts": [], "transport_retries": 0,
             "stage_timeout_seconds": self.stage_timeout_seconds, "validation_attempts": [],
         }
+        if shared and missing_mode == "text":
+            call.update(selection_review_version=FACT_SELECTION_REVIEW_VERSION,
+                        selection_review_request_limit=1, selection_review_requests=0)
         started = time.perf_counter()
         seen = set()
+        previous_legal_choices = []
         request_messages = messages
         try:
             for attempt in range(self.max_contract_repairs + 1):
@@ -320,6 +373,7 @@ class OpenAICompatibleRelationPlanner:
                 response = self._complete_with_retries(
                     request_messages, schema, call, attempt, started + self.stage_timeout_seconds)
                 call["response_text"] = response
+                parsed = None
                 try:
                     parsed = parse_candidate_response(response)
                 except (ValueError, TypeError) as exc:
@@ -334,6 +388,11 @@ class OpenAICompatibleRelationPlanner:
                         errors = exc.errors
                     else:
                         call["validation_attempts"].append({"attempt": attempt, "response_text": response, "errors": []})
+                        if shared:
+                            trigger = selection_review_trigger(knowledge, parsed, missing_mode, record.label)
+                            if trigger:
+                                result = self._review_fact_selection(record.label, knowledge, parsed, trigger,
+                                                                     call, started + self.stage_timeout_seconds)
                         call.update(status="applied", validation_errors=[])
                         return result
                 call["validation_attempts"].append({"attempt": attempt, "response_text": response, "errors": errors})
@@ -343,11 +402,19 @@ class OpenAICompatibleRelationPlanner:
                         "repeated_invalid_response" if fingerprint in seen else "repair_limit_reached")
                     raise RelationPlanValidationError(errors)
                 seen.add(fingerprint)
-                request_messages = [*messages, {"role": "user", "content":
-                    "Correct these validation errors using the original source input. Return the complete "
-                    + ("status/selected_fact_ids" if shared else "status/candidates") +
-                    " object only. Do not add facts or change evidence.\n" +
-                    json.dumps(errors, ensure_ascii=False)}]
+                if shared:
+                    repair = build_fact_selection_repair(knowledge, parsed, errors,
+                        self.max_selected_facts, previous_legal_choices)
+                    previous_legal_choices = repair["previous_legal_choices"]
+                    request_messages = [*messages, {"role": "user", "content": repair["prompt"]}]
+                    call.setdefault("selection_repairs", []).append({
+                        "attempt": attempt + 1, "error_counts": repair["error_counts"],
+                        "previous_legal_choices": list(previous_legal_choices), "prompt": repair["prompt"]})
+                else:
+                    request_messages = [*messages, {"role": "user", "content":
+                        "Correct these validation errors using the original source input. Return the complete "
+                        "status/candidates object only. Do not add facts or change evidence.\n" +
+                        json.dumps(errors, ensure_ascii=False)}]
         except Exception as exc:
             call.update(status="failed", error_type=type(exc).__name__, error_message=str(exc))
             setattr(exc, "model_call", call)

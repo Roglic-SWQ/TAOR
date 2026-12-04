@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, is_dataclass, replace
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import time
@@ -12,7 +12,6 @@ from mmkgc.plan_schema import FACT_GROUNDED_SCHEMAS as CANDIDATE_PLAN_SCHEMAS
 from mmkgc.ranking.context import (
     RankingContext,
     build_kg_reference,
-    build_structured_kg_triples,
     build_visual_constraint_text,
     candidate_generated_text,
     candidate_ranking_context,
@@ -32,16 +31,13 @@ from mmkgc.ranking.fusion import (
 from mmkgc.ranking.hard_gate import (
     deterministic_candidate_gate,
 )
-from mmkgc.ranking.graph_alignment import (
-    structured_kg_alignment,
-)
 from mmkgc.ranking.image_input import ImageInput, ImageInputError
 from mmkgc.ranking.profiles import Stage4Profile, required_scorers_for_mode
 from mmkgc.ranking.scorers.gpt4omini_judge import GPT4OMiniJudgeParseError
 from mmkgc.observation import OBSERVATION_VERSION
 
 
-SCORE_VERSION = "stage4_image_fusion_v4_no_visual_graph"
+SCORE_VERSION = "stage4_observation_fusion_v12"
 RANKER_NAME = "model_fusion"
 _JUDGE_SCORER_KEY = "gpt4omini_judge"
 JUDGE_OUTPUT_SCORER_NAME = "gpt4omini_judge"
@@ -64,7 +60,10 @@ class ModelFusionRankingEngine:
         self.scorers = dict(scorers)
         self.judge_wait_callback = None
 
-    def rank(self, context: RankingContext) -> dict[str, Any]:
+    def rank_text_repair(self, context, bases):
+        return self.rank(context, text_repair_bases=bases)
+
+    def rank(self, context: RankingContext, *, text_repair_bases=None) -> dict[str, Any]:
         required = sorted(
             required_scorers_for_mode(
                 self.profile,
@@ -92,6 +91,7 @@ class ModelFusionRankingEngine:
             required_set,
             optional_set,
             failed_optional_scorers,
+            text_repair_bases=text_repair_bases,
         )
         image_items = self._rank_single_modality(
             context,
@@ -112,6 +112,8 @@ class ModelFusionRankingEngine:
                                if call.get("scorer") == JUDGE_OUTPUT_SCORER_NAME and call.get("status") == "failed"]
         if status == "no_valid_candidate" and evaluation_failures:
             status = "evaluation_failed"
+        elif context.missing_mode == "text" and status == "completed" and evaluation_failures:
+            status = "degraded"
 
         return {
             "ranking_status": status,
@@ -144,6 +146,86 @@ class ModelFusionRankingEngine:
         ]
         if missing:
             raise RequiredScorerError(f"missing required scorer: {missing[0]}")
+
+    def review_image_prompt(self, context, candidate, operations):
+        reviewer = getattr(self.scorers.get(_JUDGE_SCORER_KEY), "review_image_prompt", None)
+        if not callable(reviewer):
+            raise RuntimeError("configured judge cannot review an image repair prompt")
+        return reviewer(candidate_ranking_context(context, candidate), candidate, operations)
+
+    def review_image_expression(self, context, candidate):
+        reviewer = getattr(self.scorers.get(_JUDGE_SCORER_KEY), "review_image_expression", None)
+        if not callable(reviewer):
+            raise RuntimeError("configured judge cannot plan an expression improvement")
+        scoped = candidate_ranking_context(context, candidate)
+        pixels = self._image_input_for(context, candidate)
+        scoped = replace(scoped, generated_image_inputs={candidate["candidate_id"]: pixels} if pixels else {})
+        return reviewer(scoped, candidate)
+
+    def review_image_expression_result(self, context, candidate):
+        reviewer = getattr(self.scorers.get(_JUDGE_SCORER_KEY), "review_image_expression_result", None)
+        if not callable(reviewer):
+            raise RuntimeError("configured judge cannot assess an expression improvement")
+        scoped = candidate_ranking_context(context, candidate)
+        pixels = self._image_input_for(context, candidate)
+        scoped = replace(scoped, generated_image_inputs={candidate["candidate_id"]: pixels} if pixels else {})
+        return reviewer(scoped, candidate)
+
+    def review_image_reflection(self, context, original, revised):
+        reviewer = getattr(self.scorers.get(_JUDGE_SCORER_KEY), "review_image_reflection", None)
+        if not callable(reviewer):
+            raise RuntimeError("configured judge cannot compare image reflection pixels")
+        scoped = candidate_ranking_context(context, original)
+        pixels = {item["candidate_id"]: self._image_input_for(context, item) for item in (original, revised)}
+        scoped = replace(scoped, generated_image_inputs={key: value for key, value in pixels.items() if value})
+        return reviewer(scoped, _plain(original), _plain(revised))
+
+    def review_image_text_edit(self, context, candidate, task):
+        reviewer = getattr(self.scorers.get(_JUDGE_SCORER_KEY), "review_image_text_edit", None)
+        if not callable(reviewer):
+            raise RuntimeError("configured judge cannot plan sourced image text")
+        scoped = candidate_ranking_context(context, candidate)
+        pixels = self._image_input_for(context, candidate)
+        scoped = replace(scoped, generated_image_inputs={candidate["candidate_id"]: pixels} if pixels else {})
+        return reviewer(scoped, _plain(candidate), _plain(task))
+
+    def verify_image_text(self, context, candidate):
+        reviewer = getattr(self.scorers.get(_JUDGE_SCORER_KEY), "verify_image_text", None)
+        if not callable(reviewer):
+            raise RuntimeError("configured judge cannot transcribe image text")
+        pixels = self._image_input_for(context, candidate)
+        scoped = replace(context, generated_image_inputs={candidate["candidate_id"]: pixels} if pixels else {})
+        return reviewer(scoped, _plain(candidate))
+
+    def review_text_repair(self, context, original, revised, conflicts):
+        reviewer = getattr(self.scorers.get(_JUDGE_SCORER_KEY), 'review_text_repair', None)
+        if not callable(reviewer):
+            raise RuntimeError('Configured judge cannot compare text repair judgments')
+        results, comparisons, call = reviewer(candidate_ranking_context(context, original),
+                                               _plain(original), _plain(revised), conflicts)
+        call['previous_judgments'] = {key: _plain({field: candidate.get(field) for field in
+            ('candidate_id', 'observation', 'judge_rubrics', 'model_scores', 'final_score')})
+            for key, candidate in zip(('a', 'b'), (original, revised))}
+        items = []
+        for candidate, result in zip((original, revised), results, strict=True):
+            _validate_score_result(JUDGE_OUTPUT_SCORER_NAME, result.score)
+            item = _plain(candidate)
+            item['model_scores'][JUDGE_OUTPUT_SCORER_NAME] = _result_score(result.score)
+            item['hard_gate'] = _gate_payload(result.gate)
+            item['soft_violations'] = list(result.gate.soft_violations)
+            item['ranking_reason'] = result.gate.reason
+            item['observation'] = _plain(result.observation)
+            item['judge_rubrics'] = _plain({key: value for key, value in result.score.details.items()
+                if key in {'rubric_version', 'rubric_scores', 'rubric_aggregation', 'unverified_additions',
+                    'repair_suggestions', 'text_assertion_protocol', 'text_judge_wire_version', 'assertion_bindings',
+                    'assertion_validation', 'assertion_quote_normalizations', 'text_judge_provenance',
+                    'text_delta_review'}})
+            item['repair_review_status'] = ('incomplete' if any(c['verdict'] == 'unresolved' for c in comparisons)
+                                            and candidate is revised else 'completed')
+            item['judge_comparison'] = {'version': call['review_version'], 'comparisons': comparisons}
+            self._finalize_single_item('text', item)
+            items.append(item)
+        return items[0], items[1], call
 
     def _optional_scorers_for_context(
         self,
@@ -184,6 +266,7 @@ class ModelFusionRankingEngine:
         required_scorers: set[str],
         optional_scorers: set[str],
         failed_optional_scorers: list[str],
+        *, text_repair_bases=None,
     ) -> list[dict[str, Any]]:
         if context.missing_mode != modality:
             return []
@@ -192,6 +275,9 @@ class ModelFusionRankingEngine:
             if modality == "text"
             else list(context.image_candidates)
         )
+        if modality == 'text' and text_repair_bases:
+            source_candidates = [{**_plain(c), '_text_judge_base': text_repair_bases[c['candidate_id']]}
+                                 if c['candidate_id'] in text_repair_bases else c for c in source_candidates]
         image_inputs = [
             self._image_input_for(context, candidate) if modality == "image" else None
             for candidate in source_candidates
@@ -279,7 +365,7 @@ class ModelFusionRankingEngine:
         deterministic_gate: GateResult,
     ) -> dict[str, Any]:
         return {
-            **_plain(candidate),
+            **{k: v for k, v in _plain(candidate).items() if k != '_text_judge_base'},
             "model_scores": {},
             "auxiliary_metrics": {},
             "hard_gate": _gate_payload(deterministic_gate),
@@ -325,10 +411,11 @@ class ModelFusionRankingEngine:
                     model_calls[-1]["latency_ms"] = latency_ms
                     continue
                 if isinstance(exc, GPT4OMiniJudgeParseError):
+                    unavailable = getattr(exc, "details", {}).get("evaluation_status") == "judge_unavailable"
                     gate = GateResult(
                         "reject",
                         JUDGE_OUTPUT_SCORER_NAME,
-                        hard_violations=("malformed_candidate",),
+                        hard_violations=("judge_unavailable" if unavailable else "malformed_candidate",),
                         reason=f"{JUDGE_OUTPUT_SCORER_NAME} parse error: {type(exc).__name__}",
                     )
                     items[index]["hard_gate"] = _gate_payload(gate)
@@ -385,6 +472,14 @@ class ModelFusionRankingEngine:
             items[index]["soft_violations"] = list(gate.soft_violations)
             items[index]["ranking_reason"] = gate.reason
             observation = getattr(result, "observation", None)
+            if result.score.details.get("rubric_version"):
+                items[index]["judge_rubrics"] = _plain({key: result.score.details[key] for key in (
+                    "rubric_version", "rubric_scores", "rubric_aggregation", "unverified_additions", "repair_suggestions",
+                    "protocol_version", "visual_observations", "fact_verification", "fact_score_resolution",
+                    "text_assertion_protocol", "text_judge_wire_version", "assertion_bindings", "assertion_validation", "assertion_quote_normalizations",
+                    "generation_context", "text_delta_review", "text_judge_provenance",
+                    "image_score_semantics", "strict_fact_verification", "fact_expression_checks", "fact_expression_resolution")
+                    if key in result.score.details})
             if observation is not None:
                 items[index]["observation"] = _plain(observation)
             model_calls.append(
@@ -537,61 +632,6 @@ class ModelFusionRankingEngine:
                             result=score,
                         )
                     )
-        extractor = self.scorers.get(_JUDGE_SCORER_KEY)
-        if survivors and (extractor is None or not hasattr(extractor, "extract_text_graph")):
-            raise RequiredScorerError(
-                "gpt4omini_judge must support extract_text_graph for structured KG alignment"
-            )
-
-        def extract(entry):
-            _index, candidate = entry
-            try:
-                return extractor.extract_text_graph(_plain(candidate)), None
-            except Exception as exc:
-                return None, exc
-
-        # Graph extraction is a remote judge call; run it under the same
-        # bounded concurrency as judging, keeping the audit loop in input order.
-        outcomes = self._remote_candidate_calls(
-            survivors, extract, thread_name="mmkgc-gpt-extract",
-        )
-        for (index, candidate), (candidate_graph, exc) in zip(survivors, outcomes, strict=True):
-            if exc is not None:
-                raise RequiredScorerError(
-                    f"text graph extraction failed: {type(exc).__name__}"
-                ) from exc
-            target_triples = build_structured_kg_triples(candidate_ranking_context(context, candidate), "text")
-            alignment = structured_kg_alignment(
-                target_triples,
-                candidate_graph.get("triples", []),
-            )
-            score = float(alignment["score"])
-            items[index]["auxiliary_metrics"]["structured_kg_alignment"] = {
-                **_plain(alignment),
-                "target_triples": _plain(target_triples),
-                "candidate_triples": _plain(candidate_graph.get("triples", [])),
-            }
-            items[index]["model_scores"]["structured_kg_alignment"] = score
-            model_calls.append(
-                _model_call(
-                    scorer="structured_kg_alignment",
-                    kind="text",
-                    candidate_id=str(candidate.get("candidate_id", "")),
-                    result=ScoreResult(
-                        raw_score=score,
-                        normalized_score=score,
-                        status="scored",
-                        model_name=getattr(extractor, "model_name", "graph-extractor"),
-                        details={
-                            "target_count": alignment["target_count"],
-                            "candidate_count": alignment["candidate_count"],
-                            "precision": alignment["precision"],
-                            "recall": alignment["recall"],
-                            "f1": alignment["f1"],
-                        },
-                    ),
-                )
-            )
 
     def _apply_image_scores(
         self,
@@ -661,12 +701,10 @@ class ModelFusionRankingEngine:
             return
 
         if modality == "text":
-            structured = item["model_scores"].get("structured_kg_alignment", 0.0)
-            sentence_bert = item["model_scores"].get("sentence_bert", structured)
-            judge = _judge_model_score(item["model_scores"], structured)
+            sentence_bert = item["model_scores"].get("sentence_bert", 0.0)
+            judge = _judge_model_score(item["model_scores"], 0.0)
             final = fuse_text_candidate_score(
                 sentence_bert=sentence_bert,
-                structured_kg_alignment=structured,
                 judge=judge,
             )
         else:
@@ -678,6 +716,12 @@ class ModelFusionRankingEngine:
                 blip=blip,
                 judge=judge,
             )
+        rubric = item.get("judge_rubrics")
+        if rubric:
+            # Neither semantic embeddings nor polish may undo an evidence-bound
+            # entity/fact cap. Null factual scores are not replaced with 0 or 4.
+            caps = rubric["rubric_aggregation"]["caps"]
+            final = min(final, *caps.values())
         item["model_scores"]["candidate_score"] = final
         item["candidate_score"] = final
         item["fused_score"] = final

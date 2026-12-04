@@ -1,0 +1,10 @@
+lmm:
+  api_protocol: gemini_generate_content
+  model_name: gemini-3.1-pro-preview
+  base_url_env: GEMINI_JUDGE_BASE_URL
+  api_key_env: GEMINI_JUDGE_API_KEY
+
+inference:
+  structured_response_format: json_object
+  max_token: 16384
+  temperature: 0.0

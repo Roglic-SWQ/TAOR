@@ -43,8 +43,11 @@ class Views:
         self.duplicate = duplicate
     def generate_with_context(self, label, entity_type, relation, angle, facts, *, context):
         self.calls.append(deepcopy(context))
-        index = 1 if self.duplicate else len(self.calls)
-        return {'positive_prompt': f'Museum red brick facade and arched entrance, composition {index}',
+        views = [(framing, placement) for placement in ('centered subject', 'subject on the left', 'subject on the right')
+                 for framing in ('medium framing', 'close framing', 'wide framing')]
+        framing, placement = views[(0 if self.duplicate else len(self.calls) - 1) % len(views)]
+        return {'positive_prompt': 'Museum red brick facade and arched entrance, '
+                + framing + ', ' + placement,
                 'used_text_cues': [], 'omitted_risky_details': []}
 
 
@@ -76,7 +79,8 @@ def test_selection_may_use_less_than_limit_without_candidate_allocations():
     _, prompt = fact_selection_prompt('Museum', 'image', before, 8)
     payload = json.loads(prompt)
     assert payload['max_selected_facts'] == 8
-    assert 'candidate_budget' not in payload and 'candidates' not in payload['output_template']
+    assert 'candidate_budget' not in payload and 'output_template' not in payload
+    assert payload['allowed_fact_ids'] == [fact['fact_id'] for fact in before['relation_facts']]
     assert 'PRIVATE_TARGET' not in prompt
 
 
@@ -159,11 +163,14 @@ def test_views_share_facts_and_checks_and_receive_previous_presentations(monkeyp
     assert 'candidates' not in artifact and 'candidate_budget' not in artifact
 
 
-def test_duplicate_presentations_do_not_generate_duplicate_images():
+def test_duplicate_presentations_fill_with_explicit_seed_variants():
     _, _, _, views, result = generated(duplicate=True, budget=4)
-    assert len(views.calls) == 4
-    assert len(result['relation_alternation_generation']['image_candidates']) == 1
-    assert len(result['generated_image_artifacts']) == 1
+    # The stub emits one request per draft; each rejected slot has two rewrites.
+    assert len(views.calls) == 10
+    assert len(result['relation_alternation_generation']['image_candidates']) == 4
+    assert len(result['generated_image_artifacts']) == 4
+    summary=result['relation_alternation_generation']['image_prompt_search']
+    assert summary['unique_prompt_count']==1 and summary['seed_variant_count']==3
     assert all(len(call['presentation_context']['previous_candidates']) == 1 for call in views.calls[1:])
 
 
@@ -237,7 +244,7 @@ def test_no_evidence_produces_no_synthetic_candidates():
 
 
 @pytest.mark.parametrize('duplicate', [False, True])
-def test_shared_selection_and_fewer_candidates_resume_original_image_bytes(tmp_path, duplicate):
+def test_shared_selection_and_seed_variants_resume_original_image_bytes(tmp_path, duplicate):
     knowledge, selection, reasoning = selected()
     call = {'stage': 'stage2_selection', 'status': 'applied', 'response_schema_version': FACT_SELECTION_SCHEMA,
             'max_selected_facts': 8, 'response_text': json.dumps(reply())}
@@ -249,23 +256,49 @@ def test_shared_selection_and_fewer_candidates_resume_original_image_bytes(tmp_p
     entity_dir = next(writer.entities_dir.iterdir())
     restored, generated_result = load_saved_image_run(entity_dir, target(), 3)
     assert restored.selection['fine_grained_relation_selection']['selected_fact_ids'] == ['rf:2', 'rf:3']
-    assert len(generated_result['generated_image_artifacts']) == (1 if duplicate else 3)
+    assert len(generated_result['generated_image_artifacts']) == 3
     for image in generated_result['generated_image_artifacts']:
         assert image.image_bytes == (entity_dir / image.relative_image_path).read_bytes()
+    resumed_candidates=generated_result['relation_alternation_generation']['image_candidates']
+    assert sum(c['metadata']['image_candidate_kind']=='seed_variant' for c in resumed_candidates)==(2 if duplicate else 0)
+    resaved=_stage_artifact('relation_alternation_generation',generated_result['relation_alternation_generation'])['data']
+    assert [c['presentation']['image_candidate_kind'] for c in resaved['image_candidates']]==[
+        c['metadata']['image_candidate_kind'] for c in resumed_candidates]
 
 
-def test_repair_keeps_shared_facts_without_running_multiview_planning_again():
-    knowledge, selection, reasoning, _, _ = generated()
+@pytest.mark.parametrize("route", ["edit_prompt", "resample"])
+def test_repair_keeps_shared_facts_without_running_multiview_planning_again(route):
+    knowledge, selection, reasoning, _, initial = generated()
     generator = Views()
+    original = initial['relation_alternation_generation']['image_candidates'][1]
+    fact = next(item for item in original['verification_targets'] if item['fact_id'] == 'rf:2')
     feedback = {'schema_version': 'candidate_fact_repair_v1', 'candidate_feedback': [{
-        'candidate_id': 'image_002', 'operations': [], 'repair_actions': ['remove unsupported detail'],
-        'previous_prompt': 'Museum with unsupported detail'}]}
+        'candidate_id': 'image_002', 'repair_route': route,
+        'operations': [{'action': 'replace', 'check_id': fact['check_id'], 'fact_id': fact['fact_id'],
+            'expected': fact['claim'], 'observed': 'blue brick facade',
+            'evidence_refs': fact['evidence_refs'], 'evidence': ['pixel: blue facade']}],
+        'previous_candidate': original, 'previous_prompt': original['positive_prompt']}]}
     repaired = safer_relation_alternation_generation(target(), 'image', knowledge, reasoning, selection,
         None, generator, Images(), candidate_budget=3, failed_ranking={}, stage3_feedback=feedback)
     items = repaired['relation_alternation_generation']['image_candidates']
     assert [item['source_candidate_id'] for item in items] == ['image_002']
     assert items[0]['source_fact_refs'] == ['rf:2', 'rf:3']
-    assert 'presentation_context' not in generator.calls[0]
+    if route == 'edit_prompt':
+        assert 'presentation_context' not in generator.calls[0]
+    else:
+        assert generator.calls == []
+        assert items[0]['positive_prompt'] == original['positive_prompt']
+
+
+def test_freeform_feedback_without_a_fact_operation_does_not_generate_a_repair():
+    knowledge, selection, reasoning = selected()
+    generator = Views()
+    feedback = {'schema_version': 'candidate_fact_repair_v1', 'candidate_feedback': [{
+        'candidate_id': 'image_002', 'operations': [], 'repair_actions': ['make it better']}]}
+    repaired = safer_relation_alternation_generation(target(), 'image', knowledge, reasoning, selection,
+        None, generator, Images(), candidate_budget=3, failed_ranking={}, stage3_feedback=feedback)
+    assert repaired['relation_alternation_generation']['image_candidates'] == []
+    assert generator.calls == []
 
 
 def test_previous_presentations_are_task_context_and_not_new_source_facts():
@@ -275,5 +308,8 @@ def test_previous_presentations_are_task_context_and_not_new_source_facts():
     prompt = build_generation_prompt('image', payload)
     actual = json.loads(prompt.split('INPUT_JSON:\n', 1)[1])
     assert actual['presentation_context']['previous_candidates'] == context['presentation_context']['previous_candidates']
+    assert actual['presentation_context']['previous_prompt'] == context['presentation_context']['previous_candidates'][-1]
+    assert 'requested_rendering' not in actual['presentation_context']
+    assert 'previous_renderings' not in actual['presentation_context']
     assert actual['source_facts'] == context['source_facts']
     assert 'not invented unseen geometry' in prompt

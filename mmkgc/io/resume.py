@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from mmkgc.adapters.base import GeneratedImageArtifact
-from mmkgc.data import EntityRecord
+from mmkgc.data import EntityRecord, existing_image_paths
 from mmkgc.pipeline import PreparedEntity
 from mmkgc.stages.plan_context import compile_plan_context
 from mmkgc.stages.relation_planning import apply_candidate_slot_plans
@@ -17,6 +17,16 @@ from mmkgc.stages.candidate_planning import FACT_SELECTION_SCHEMA, apply_fact_se
 
 
 def _validate_saved_media_sources(knowledge: dict[str, Any], record: EntityRecord) -> None:
+    from mmkgc.adapters.image_knowledge import image_modeling_entries
+    images = image_modeling_entries(knowledge.get("image_modeling", {}))
+    if images and existing_image_paths(record) != [entry["original_image"]["asset"] for entry in images]:
+        raise ValueError("Current source image assets differ from the saved generation inputs")
+    for entry in images:
+        original = entry["original_image"]
+        path = Path(original["resolved_path"])
+        if (not path.is_file() or path.stat().st_size != original["byte_count"]
+                or hashlib.sha256(path.read_bytes()).hexdigest() != original["sha256"]):
+            raise ValueError("Current source image bytes differ from the saved generation inputs")
     for modality, entry in knowledge.get("media_modeling", {}).items():
         original = entry["original_media"]
         if str(record.existing_modalities.get(modality)) != original["asset"]:
@@ -42,7 +52,7 @@ def load_saved_image_run(entity_dir: str | Path, record: EntityRecord, candidate
     knowledge = {
         "schema_version": v3["schema_version"], "stage1_v3": {
             key: deepcopy(value) for key, value in v3.items()
-            if key not in {"relation_facts", "triples", "evidence_catalog", "entity", "relevance_selection", "image_modeling", "media_modeling", "source_inputs"}},
+            if key not in {"relation_facts", "triples", "evidence_catalog", "entity", "relevance_selection", "image_modeling", "media_modeling", "source_inputs", "source_extraction"}},
         "entity_profile": {"entity_type": profile["primary_type"], "type": profile["primary_type"],
             "secondary_types": profile.get("secondary_types", []), "semantic_domain": profile.get("semantic_domains", []),
             "core_identity": profile["core_identity"], "type_evidence": profile.get("evidence_refs", []),
@@ -58,7 +68,7 @@ def load_saved_image_run(entity_dir: str | Path, record: EntityRecord, candidate
             raise ValueError("Saved triple knowledge belongs to another entity")
     if "relevance_selection" in v3:
         knowledge["relevance_selection"] = deepcopy(v3["relevance_selection"])
-    for key in ("image_modeling", "media_modeling", "source_inputs"):
+    for key in ("image_modeling", "media_modeling", "source_inputs", "source_extraction"):
         if key in v3:
             knowledge[key] = deepcopy(v3[key])
     _validate_saved_media_sources(knowledge, record)

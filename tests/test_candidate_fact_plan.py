@@ -13,7 +13,7 @@ from mmkgc.adapters.base import GeneratedImageArtifact
 from mmkgc.adapters.qwen import QwenConfig, QwenLocalTextGenerator, QwenLocalImagePromptGenerator
 from mmkgc.adapters.relation_planner import OpenAICompatibleRelationPlanner
 from mmkgc.data import EntityRecord
-from mmkgc.generation_prompts import IMAGE_PROMPT_VERSION, IMAGE_SYSTEM
+from mmkgc.generation_prompts import IMAGE_PROMPT_VERSION, IMAGE_SYSTEM, TEXT_PROMPT_VERSION
 from mmkgc.io.resume import load_saved_image_run
 from mmkgc.io.writer import RunWriter, _stage_artifact
 from mmkgc.pipeline import MMKGCPipeline, PreparedEntity
@@ -251,12 +251,15 @@ def test_qwen_original_profile_uses_fact_only_context_and_stage3_presentation(mo
     prompt = client._build_prompt('Museum', 'museum', 'facade material', 'UNREQUESTED_ANGLE_SENTINEL',
                                   [], fake_generator.calls[1])
     payload = json.loads(prompt.split('INPUT_JSON:\n', 1)[1])
-    assert payload['task']['presentation_policy'] == 'stage3'
-    assert 'generation_angle' not in payload['task'] and 'diversity_axis' not in payload['task']
+    if mode == "image":
+        assert payload["task"]["presentation_policy"] == "stage3"
+        assert "generation_angle" not in payload["task"] and "diversity_axis" not in payload["task"]
+    else:
+        assert "task" not in payload
     assert 'UNREQUESTED_ANGLE_SENTINEL' not in prompt
     assert [fact['fact_id'] for fact in payload['source_facts']] == ['rf:2']
     assert client._prompt_metadata(prompt)['prompt_version'] == (
-        'entity_semantics_text_v4' if mode == 'text' else IMAGE_PROMPT_VERSION)
+        TEXT_PROMPT_VERSION if mode == 'text' else IMAGE_PROMPT_VERSION)
 
 
 @pytest.mark.parametrize('local_qwen', [True, False])
@@ -441,7 +444,7 @@ def test_real_ranking_engine_uses_candidate_local_plans_for_all_scorers(mode):
     assert ranking['ranking_status'] == 'completed'
     assert {fact['fact_id'] for fact in judge.inputs[f'{mode}_002']['supported_facts']} == {'rf:2'}
     if mode == 'text':
-        assert all(item['model_scores']['structured_kg_alignment'] == 1
+        assert all(item['final_score'] == pytest.approx(0.8)
                    for item in ranking['text_ranking']['ranked_candidates'])
         assert any('red brick' in value and 'arch' not in value for value in text.references)
     else:
@@ -461,7 +464,10 @@ def test_reflection_reuses_original_fact_plan_without_role_or_quota_replanning()
     ranking = {'ranking_status': 'completed', 'text_ranking': {
         'best_candidate_id': original['candidate_id'], 'ranked_candidates': [observed]}}
     feedback = build_stage3_feedback(ranking, attempt=1, generation=generation['relation_alternation_generation'])
-    generator = Generator()
+    class ChangedRepair(Generator):
+        def generate_with_context(self, *args, context):
+            return super().generate_with_context(*args, context=context) + ' Revised expression.'
+    generator = ChangedRepair()
     repaired = safer_relation_alternation_generation(target(), 'text', knowledge, reasoning, selection,
         generator, Generator(True), None, candidate_budget=3, failed_ranking=ranking, stage3_feedback=feedback)
     items = repaired['relation_alternation_generation']['text_candidates']

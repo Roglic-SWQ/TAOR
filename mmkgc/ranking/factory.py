@@ -6,8 +6,6 @@ import base64
 import asyncio
 from io import BytesIO
 import json
-import signal
-import threading
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 from urllib import error, request
@@ -95,15 +93,27 @@ def _build_scorers(
         )
     judge_config = load_qwen_config(profile.gpt4omini_judge.model_config)
     scorers["gpt4omini_judge"] = GPT4OMiniRankingJudge(
-        _OpenAICompatibleCompletionClient(
+        build_judge_completion_client(
             judge_config,
             timeout_seconds=profile.gpt4omini_judge.timeout_seconds,
         ),
         model_name=judge_config.model_name,
         max_retries=profile.gpt4omini_judge.max_retries,
         retry_backoff_seconds=profile.gpt4omini_judge.retry_backoff_seconds,
+        use_rubrics=True,
+        use_image_fact_expression=True,
     )
     return scorers
+
+
+def build_judge_completion_client(config: Any, *, timeout_seconds: float):
+    """Select the explicitly configured wire protocol, preserving the Judge rubric."""
+    protocol = getattr(config, "api_protocol", "openai")
+    if protocol == "gemini_generate_content":
+        return _GeminiGenerateContentClient(config, timeout_seconds=timeout_seconds)
+    if protocol == "openai":
+        return _OpenAICompatibleCompletionClient(config, timeout_seconds=timeout_seconds)
+    raise ValueError("Unsupported Judge API protocol")
 
 
 def _required_model_dir(config: LocalScorerConfig, name: str) -> Path:
@@ -168,8 +178,18 @@ class _OpenAICompatibleCompletionClient:
             ], response_schema=response_schema,
         )
 
-    def complete_multimodal(self, prompt: str, image_data_url: str, *, response_schema: dict[str, Any] | None = None) -> str:
-        image_data_url = _compact_judge_image_url(image_data_url)
+    def complete_multimodal(self, prompt: str, image_data_url: str | list[str], *, response_schema: dict[str, Any] | None = None,
+                            image_labels: list[str] | None = None) -> str:
+        urls = image_data_url if isinstance(image_data_url, list) else [image_data_url]
+        if image_labels is not None and len(image_labels) != len(urls):
+            raise ValueError("image labels must match attached images")
+        content = [{"type": "text", "text": prompt}]
+        for index, url in enumerate(urls):
+            if image_labels is not None:
+                content.append({"type": "text", "text": image_labels[index]})
+            elif len(urls) > 1:
+                content.append({"type": "text", "text": "ORIGINAL IMAGE" if index == 0 else "REVISED IMAGE"})
+            content.append({"type": "image_url", "image_url": {"url": _compact_judge_image_url(url)}})
         return self._chat_completion(
             [
                 {
@@ -181,13 +201,7 @@ class _OpenAICompatibleCompletionClient:
                 },
                 {
                     "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt},
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": image_data_url},
-                        },
-                    ],
+                    "content": content,
                 },
             ], response_schema=response_schema,
         )
@@ -195,8 +209,12 @@ class _OpenAICompatibleCompletionClient:
     def complete_structured(self, prompt: str, response_schema: dict[str, Any]) -> str:
         return self.complete(prompt, response_schema=response_schema)
 
-    def complete_multimodal_structured(self, prompt: str, image_data_url: str, response_schema: dict[str, Any]) -> str:
+    def complete_multimodal_structured(self, prompt: str, image_data_url: str | list[str], response_schema: dict[str, Any]) -> str:
         return self.complete_multimodal(prompt, image_data_url, response_schema=response_schema)
+
+    def complete_image_crops_structured(self, prompt, image_data_urls, response_schema):
+        return self.complete_multimodal(prompt, image_data_urls, response_schema=response_schema,
+            image_labels=[f"TEXT CROP {index}" for index in range(len(image_data_urls))])
 
     def _chat_completion(self, messages: list[dict[str, Any]], *, response_schema: dict[str, Any] | None = None) -> str:
         endpoint = f"{str(self.config.base_url).rstrip('/')}/chat/completions"
@@ -207,9 +225,13 @@ class _OpenAICompatibleCompletionClient:
                 "max_tokens": self.max_tokens,
         }
         if response_schema is not None:
-            payload["response_format"] = {"type": "json_schema", "json_schema": {
-                "name": "stage4_judgment", "strict": True, "schema": response_schema,
-            }}
+            if getattr(self.config, "structured_response_format", "json_schema") == "json_object":
+                # The full contract remains in the prompt and is checked locally.
+                payload["response_format"] = {"type": "json_object"}
+            else:
+                payload["response_format"] = {"type": "json_schema", "json_schema": {
+                    "name": "stage4_judgment", "strict": True, "schema": response_schema,
+                }}
         body = json.dumps(payload).encode("utf-8")
         headers = {"Content-Type": "application/json"}
         if self.config.api_key:
@@ -232,42 +254,15 @@ class _OpenAICompatibleCompletionClient:
         return str(content)
 
     def _open_json_with_timeout(self, req: request.Request) -> dict[str, Any]:
-        if threading.current_thread() is not threading.main_thread():
-            # SIGALRM is unavailable in worker threads. Async cancellation keeps
-            # a total request deadline, including a response that trickles data.
-            return asyncio.run(self._open_json_async(req))
-        previous_timer: tuple[float, float] | None = None
-        previous_handler: Any | None = None
-        use_hard_timeout = threading.current_thread() is threading.main_thread()
-
-        def _raise_timeout(_signum: int, _frame: Any) -> None:
-            raise TimeoutError("ranking judge request timed out")
-
-        if use_hard_timeout:
-            previous_handler = signal.getsignal(signal.SIGALRM)
-            previous_timer = signal.setitimer(
-                signal.ITIMER_REAL,
-                float(self.timeout_seconds),
-            )
-            signal.signal(signal.SIGALRM, _raise_timeout)
-        try:
-            with request.urlopen(req, timeout=self.timeout_seconds) as response:
-                return json.loads(response.read().decode("utf-8"))
-        finally:
-            if use_hard_timeout:
-                signal.setitimer(
-                    signal.ITIMER_REAL,
-                    previous_timer[0] if previous_timer is not None else 0.0,
-                    previous_timer[1] if previous_timer is not None else 0.0,
-                )
-                if previous_handler is not None:
-                    signal.signal(signal.SIGALRM, previous_handler)
+        # Use the same cancellable request deadline on Windows, POSIX, and
+        # worker threads, including when the server keeps trickling response data.
+        return asyncio.run(self._open_json_async(req))
 
     async def _open_json_async(self, req: request.Request) -> dict[str, Any]:
         try:
             import httpx
         except ImportError as exc:
-            raise RuntimeError("Concurrent GPT requests require httpx; install requirements.txt") from exc
+            raise RuntimeError("GPT requests require httpx; install requirements.txt") from exc
 
         async def fetch():
             try:
@@ -293,3 +288,67 @@ class _OpenAICompatibleCompletionClient:
             return await asyncio.wait_for(fetch(), timeout=self.timeout_seconds)
         except asyncio.TimeoutError as exc:
             raise TimeoutError("ranking judge request timed out") from exc
+
+
+class _GeminiGenerateContentClient(_OpenAICompatibleCompletionClient):
+    """Gemini native transport; keep image bytes, source boundaries and validation."""
+
+    def complete_multimodal(self, prompt, image_data_url, *, response_schema=None, image_labels=None):
+        urls = image_data_url if isinstance(image_data_url, list) else [image_data_url]
+        if not urls or (image_labels is not None and len(image_labels) != len(urls)):
+            raise ValueError("Image labels must match nonempty attached images")
+        parts = [{"text": prompt}]
+        for i, url in enumerate(urls):
+            if image_labels is not None:
+                parts.append({"text": image_labels[i]})
+            elif len(urls) > 1:
+                parts.append({"text": "ORIGINAL IMAGE" if i == 0 else "REVISED IMAGE"})
+            if not isinstance(url, str) or not url.startswith(("data:image/png;base64,", "data:image/jpeg;base64,")):
+                raise ValueError("Gemini Judge requires local PNG/JPEG image bytes")
+            header, data = url.split(",", 1)
+            base64.b64decode(data, validate=True)
+            parts.append({"inlineData": {"mimeType": header[5:].split(";", 1)[0], "data": data}})
+        return self._generate_content(parts, response_schema)
+
+    def complete(self, prompt, *, response_schema=None):
+        return self._generate_content([{"text": prompt}], response_schema)
+
+    def _generate_content(self, parts, response_schema):
+        from urllib.parse import quote, urlsplit
+        base = str(self.config.base_url).rstrip("/")
+        parsed = urlsplit(base)
+        if parsed.query or parsed.fragment or ":generateContent" in parsed.path or "/models/" in parsed.path:
+            raise ValueError("Gemini base_url must be the API root ending in /v1beta, without model, key or action")
+        model = quote(self.config.model_name.removeprefix("models/"), safe="-._")
+        endpoint = base + "/models/" + model + ":generateContent"
+        generation = {"temperature": self.config.temperature, "maxOutputTokens": self.max_tokens}
+        if response_schema is not None:
+            generation["responseMimeType"] = "application/json"
+            if getattr(self.config, "structured_response_format", "json_object") == "json_schema":
+                generation["responseJsonSchema"] = response_schema
+        payload = {"contents": [{"role": "user", "parts": parts}], "generationConfig": generation}
+        headers = {"Content-Type": "application/json"}
+        if not self.config.api_key:
+            raise ValueError("Gemini Judge API key is not configured")
+        headers["x-goog-api-key"] = self.config.api_key
+        req = request.Request(endpoint, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+        self.last_response_metadata = None
+        try:
+            result = self._open_json_with_timeout(req)
+        except error.HTTPError as exc:
+            if exc.code in {408, 429, 500, 502, 503, 504}:
+                raise error.HTTPError(endpoint, exc.code, "Gemini Judge service temporarily unavailable", exc.headers, None) from exc
+            raise RuntimeError(f"Gemini Judge HTTP error: {exc.code}") from exc
+        candidates = result.get("candidates") or []
+        first = candidates[0] if candidates else {}
+        self.last_response_metadata = {"modelVersion": result.get("modelVersion"),
+            "responseId": result.get("responseId"), "usageMetadata": result.get("usageMetadata"),
+            "promptFeedback": result.get("promptFeedback"), "finishReason": first.get("finishReason")}
+        if first.get("finishReason") not in {None, "STOP"}:
+            raise RuntimeError("Gemini Judge incomplete response: " + str(first["finishReason"]))
+        text = "".join(p.get("text", "") for p in first.get("content", {}).get("parts", [])
+                       if not p.get("thought") and isinstance(p.get("text"), str))
+        if not text.strip():
+            raise RuntimeError("Gemini Judge returned no answer text; block reason: " +
+                               str((result.get("promptFeedback") or {}).get("blockReason", "unspecified")))
+        return text

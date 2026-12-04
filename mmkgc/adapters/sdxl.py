@@ -29,6 +29,7 @@ class SDXLConfig:
     seed: int = 20260708
     guidance_scale: float = 7.5
     device: str = "cuda"
+    reflection_strength: float = 0.35
 
 
 def _load_diffusers_pipeline(config: SDXLConfig):
@@ -55,6 +56,11 @@ def _candidate_seed(base_seed: int, candidate_id: str) -> int:
     match = re.search(r"(\d+)$", str(candidate_id or ""))
     if match:
         offset = int(match.group(1))
+        if "_safe_" in str(candidate_id):
+            # A repair of image_001 must not reuse image_001's random state.
+            # Keep initial candidate seeds unchanged and repairs reproducible.
+            digest = hashlib.sha256(str(candidate_id).encode("utf-8")).hexdigest()
+            offset += 1 + int(digest[:8], 16)
     else:
         digest = hashlib.sha256(str(candidate_id).encode("utf-8")).hexdigest()
         offset = int(digest[:8], 16)
@@ -88,10 +94,13 @@ class SDXLImageGenerator:
         self,
         config: SDXLConfig,
         pipeline_factory: Callable[[SDXLConfig], Any] | None = None,
+        edit_pipeline_factory: Callable[[Any], Any] | None = None,
     ):
         self.config = config
         self._pipeline_factory = pipeline_factory or _load_diffusers_pipeline
         self._pipeline = None
+        self._edit_pipeline_factory = edit_pipeline_factory
+        self._edit_pipeline = None
 
     def _get_pipeline(self):
         if self._pipeline is None:
@@ -202,3 +211,95 @@ class SDXLImageGenerator:
                 f"SDXL generation failed for candidate {candidate_id}: "
                 f"{type(exc).__name__}: {exc}"
             ) from exc
+
+    def edit(self, entity_key, candidate_id, positive_prompt, negative_prompt, *,
+             original_image_bytes, source_candidate_id, edit_region=None, text_edit_plan=None):
+        """Reuse original pixels, optionally copying back only a localized edited region.
+
+        Text is typeset without diffusion. A localized visual edit passes a real
+        mask to the inpainting pipeline, reusing the installed four-channel SDXL
+        weights. This is not a separately trained inpainting checkpoint.
+        """
+        from PIL import Image, ImageDraw
+        if text_edit_plan is not None:
+            from mmkgc.image_text_edit import render_text_edit, validate_text_plan
+            plan = validate_text_plan(text_edit_plan)
+            if plan["source_candidate_id"] != source_candidate_id:
+                raise ValueError("text edit source does not match original pixels")
+            start = time.perf_counter()
+            image_bytes, audit = render_text_edit(original_image_bytes, plan)
+            with Image.open(BytesIO(image_bytes)) as result:
+                size = result.size
+            metadata = self._base_record(entity_key=entity_key, candidate_id=candidate_id,
+                positive_prompt=positive_prompt, negative_prompt=negative_prompt, status="generated",
+                elapsed_ms=int((time.perf_counter() - start) * 1000), fallback_used=False,
+                seed=_candidate_seed(self.config.seed, candidate_id))
+            metadata.update(generator="source-bound-typesetter", model_name="pillow-truetype",
+                generation_mode="source_bound_text_panel", steps=0, width=size[0], height=size[1],
+                source_candidate_id=source_candidate_id,
+                source_image_sha256=hashlib.sha256(original_image_bytes).hexdigest(),
+                image_text_edit=plan, text_render_audit=audit, outside_edit_region_preserved=True)
+            return self._artifact(entity_key=entity_key, candidate_id=candidate_id, image_bytes=image_bytes,
+                                  metadata=metadata, model_call=dict(metadata))
+        from mmkgc.image_edit_contract import validate_image_token_budget
+        tokenizer_dirs = [str(Path(self.config.model_dir) / name) for name in ("tokenizer", "tokenizer_2")
+                          if (Path(self.config.model_dir) / name).is_dir()]
+        token_audit = validate_image_token_budget(positive_prompt, tokenizer_dirs)
+        if edit_region is not None:
+            from mmkgc.ranking.image_expression_review import validate_edit_region
+            edit_region = validate_edit_region(edit_region)
+        strength = self.config.reflection_strength
+        if type(strength) not in {int, float} or not 0 < strength <= 1 or int(strength * self.config.steps) < 1:
+            raise ValueError("reflection_strength must yield at least one denoising step")
+        with Image.open(BytesIO(original_image_bytes)) as source:
+            original = source.convert("RGB")
+        if self._edit_pipeline is None:
+            pipeline = self._get_pipeline()
+            if self._edit_pipeline_factory is not None:
+                self._edit_pipeline = self._edit_pipeline_factory(pipeline)
+            else:
+                from diffusers import StableDiffusionXLImg2ImgPipeline, StableDiffusionXLInpaintPipeline
+                cls = StableDiffusionXLInpaintPipeline if edit_region is not None else StableDiffusionXLImg2ImgPipeline
+                self._edit_pipeline = cls.from_pipe(pipeline)
+            self._edit_pipeline_localized = edit_region is not None
+        elif self._edit_pipeline_localized != (edit_region is not None):
+            # A run may contain both localized and full-image visual edits.
+            pipeline = self._get_pipeline()
+            if self._edit_pipeline_factory is not None:
+                self._edit_pipeline = self._edit_pipeline_factory(pipeline)
+            else:
+                from diffusers import StableDiffusionXLImg2ImgPipeline, StableDiffusionXLInpaintPipeline
+                cls = StableDiffusionXLInpaintPipeline if edit_region is not None else StableDiffusionXLImg2ImgPipeline
+                self._edit_pipeline = cls.from_pipe(pipeline)
+            self._edit_pipeline_localized = edit_region is not None
+        start = time.perf_counter()
+        seed = _candidate_seed(self.config.seed, candidate_id)
+        kwargs = {"prompt": positive_prompt, "negative_prompt": negative_prompt, "image": original,
+                  "strength": strength, "num_inference_steps": self.config.steps,
+                  "guidance_scale": self.config.guidance_scale}
+        _attach_generator(kwargs, self.config, seed)
+        mask = None
+        if edit_region is not None:
+            width, height = original.size
+            import math
+            box = (int(edit_region[0] * width), int(edit_region[1] * height),
+                   math.ceil(edit_region[2] * width), math.ceil(edit_region[3] * height))
+            mask = Image.new("L", original.size)
+            ImageDraw.Draw(mask).rectangle((box[0], box[1], box[2] - 1, box[3] - 1), fill=255)
+            kwargs.update(mask_image=mask, width=original.width, height=original.height)
+        result = self._edit_pipeline(**kwargs).images[0].convert("RGB")
+        if result.size != original.size:
+            result = result.resize(original.size)
+        if mask is not None:
+            result = Image.composite(result, original, mask)
+        metadata = self._base_record(entity_key=entity_key, candidate_id=candidate_id,
+            positive_prompt=positive_prompt, negative_prompt=negative_prompt, status="generated",
+            elapsed_ms=int((time.perf_counter() - start) * 1000), fallback_used=False, seed=seed)
+        metadata.update(generation_mode="masked_inpaint_composite" if edit_region else "img2img",
+            source_candidate_id=source_candidate_id, source_image_sha256=hashlib.sha256(original_image_bytes).hexdigest(),
+            reflection_strength=strength, edit_region=edit_region, width=result.width, height=result.height,
+            outside_edit_region_preserved=edit_region is not None)
+        if token_audit:
+            metadata["image_prompt_token_validation"] = token_audit
+        return self._artifact(entity_key=entity_key, candidate_id=candidate_id, image_bytes=_png_bytes(result),
+                              metadata=metadata, model_call=dict(metadata))

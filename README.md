@@ -34,8 +34,13 @@ Stage 1 默认采用 `grounded_triples_v2`，统一保存 `subject / relation / 
 图谱事实由程序原样带入，模型只返回实体简要身份、`extracted_triples` 和不确定项，
 不再逐条改写图谱 claim，也不单独生成 attribute 或视觉档案。主谓宾完全相同的事实合并来源，
 入边保留原始主语和宾语。文本、图片观察、视频帧／片段和音频转写／声音观察通过各自来源接入，
-可保留文件、帧号、时间段等定位。已有原图使用两步建模：先看图生成自然语言描述，
-再让模型同时读取描述和同一张原图，核对、补充并抽取三元组。视频／音频也采用两步建模：
+可保留文件、帧号、时间段等定位。已有原图使用两步建模：逐张看图生成独立描述，
+再让模型同时读取各描述与对应原图，核对、补充并联合抽取三元组。每张图保留独立证据 ID，
+完全相同的三元组合并全部来源。默认每批最多 4 张，超过时分批抽取后合并；
+`configs/qwen7b-stage1.yaml` 的 `inference.stage1_image_batch_size` 控制批大小，
+千问启动脚本通过 `QWEN_MAX_IMAGES_PER_PROMPT` 设置服务端图片上限（默认 4，修改后需重启服务）。
+MKG-W 读取 `image_alignment` 图片索引，也支持 `images_by_id` 和旧版实体名称目录。
+视频／音频也采用两步建模：
 先根据原始画面与音轨／原音频生成描述，再结合描述与同一份媒体输入抽取三元组。
 视频约每秒采一帧并保留完整主音轨，记录实际时间位置；短暂事件可能遗漏。
 两步记录描述、媒体指纹和来源引用；生成描述不作为独立佐证，也不覆盖原始输入记录。
@@ -95,8 +100,11 @@ GPT 评分请求中返回逐项 `fact_checks`：
 
 `unsupported_claims` 另行记录提供的证据无法支持的新增断言。文本证据使用
 `text:` 标记，图片使用 `pixel:` 标记。图片 Judge 查看实际生成图，CLIP / BLIP
-提供匹配分数；文本另有三元组抽取和 KG 对齐。图片侧目前依赖视觉 Judge 的逐项
-判断，尚未启用视觉关系图对齐。
+提供匹配分数。文本排序使用 `0.30 × Sentence-BERT + 0.70 × LLM Judge`，
+不再为生成正文额外抽取三元组或计算独立 KG 对齐分；Judge 继续读取共享事实与证据并
+返回逐事实核查。实体语义和可核验事实分仍限制最终总分。30%／70% 是待人工样本校准的
+初始权重，评分版本为 `stage4_observation_fusion_v9`。图片侧继续按
+`0.20 × CLIP + 0.30 × BLIP + 0.50 × Judge` 排序，尚未启用视觉关系图对齐。
 
 Reflect 当前采用 `REPAIR_CONFIDENCE = 0.8`。当前最佳候选有高置信的直接事实冲突、
 必需事实遗漏或无依据断言时，即使它已通过原有筛选，也可触发修复；没有合格候选时，
@@ -158,6 +166,12 @@ Stage 2 千问通过普通生成接口输出 JSON，提示词列出完整输出�
 
 ## 运行
 
+MKG-Y 全量 519 个缺图实体：只运行 Stage 0–3、每实体生成 3 张图片，使用
+`bash scripts/run_mkgy_image_generation.sh`，支持 `--prepare-only` 和 `--resume`。
+完整流程每实体先生成 3 张，再经 Stage 4 评分选出最佳图，支持断点恢复。
+入口为 `bash scripts/run_mkgy_image_completion.sh`，可加 `--prepare-only` 仅准备任务。
+启动顺序、恢复命令和输出位置见 [MKG-Y 图片补全](docs/mkgy-image-completion.zh.md)。
+
 先在单独终端启动千问服务：
 
 ```bash
@@ -174,6 +188,11 @@ bash scripts/run_mkgw_image_completion_4580.sh
 任务保留五阶段结果、原候选与修复候选、调用日志和耗时，不复制原图。
 使用 `--resume outputs/<任务名>` 断点续跑，使用 `--prepare-only` 只准备任务。
 详细说明见 `docs/mkgw-missing-image-output-layout.zh.md`。
+
+只生成、暂不评分时，单实体入口 `python -m mmkgc.run` 或批处理准备入口
+`python scripts/complete_mkgw_missing_images.py` 可加 `--skip-stage4`。
+该模式运行 Stage 0–3，保留全部候选图片、提示词和事实计划，结果标记为
+`not_evaluated`；不初始化评分器，也不执行基于评分的 Reflect 或选择最佳图片。
 
 服务使用独立的 `.venv-qwen7b` 环境，安装步骤见运行环境文档。
 下面示例中 `CUDA_VISIBLE_DEVICES=1` 将流水线模型放在物理 GPU 1，

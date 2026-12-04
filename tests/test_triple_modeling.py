@@ -150,6 +150,32 @@ def test_prompt_and_local_repair_schema_use_only_the_new_extraction_contract():
     assert "DO NOT repeat, rewrite" in prompt
 
 
+def test_local_triple_repair_schema_decodes_with_installed_lm_format_enforcer():
+    parser_module = pytest.importorskip("lmformatenforcer")
+    record, _, inputs, reply = example()
+    prompt = build_stage_prompt(stage="stage1_knowledge", record=record, missing_mode="image", deterministic=inputs, prior={})
+    schema = local_semantic_json_schema(prompt)
+    parser = parser_module.JsonSchemaParser(schema)
+    for character in json.dumps(reply):
+        assert character in parser.get_allowed_characters()
+        parser = parser.add_character(character)
+    assert parser.can_end()
+    repeated = deepcopy(reply)
+    repeated["extracted_triples"][0]["evidence_refs"] *= 2
+    parser = parser_module.JsonSchemaParser(schema)
+    for character in json.dumps(repeated):
+        if character not in parser.get_allowed_characters():
+            break
+        parser = parser.add_character(character)
+    else:
+        pytest.fail("The decoder accepted repeated references to the sole source")
+    invalid = deepcopy(reply)
+    invalid["entity_profile"]["core_identity"] = " "
+    assert knowledge_response_errors(inputs, invalid)
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(invalid, triple_response_schema(inputs))
+
+
 def test_default_planner_repairs_from_sources_and_exports_the_new_contract_marker():
     record, coarse, _, reply = example()
     invalid = deepcopy(reply)
@@ -217,7 +243,7 @@ def test_real_ranking_engine_preserves_text_extracted_triples_and_candidate_scop
     engine = ModelFusionRankingEngine(profile=profile, scorers={"sentence_bert": TextScores(), "gpt4omini_judge": Judge()})
     ranking = engine.rank(context)
     assert ranking["ranking_status"] == "completed"
-    assert all(item["model_scores"]["structured_kg_alignment"] == 1 for item in ranking["text_ranking"]["ranked_candidates"])
+    assert all(item["final_score"] == pytest.approx(0.8) for item in ranking["text_ranking"]["ranked_candidates"])
     scoped = candidate_ranking_context(context, context.text_candidates[0])
     assert "red brick" in build_kg_reference(scoped, "text") and "Jane" not in build_kg_reference(scoped, "text")
     assert build_structured_kg_triples(scoped, "text")[0]["object"] == "red brick"
@@ -251,7 +277,10 @@ def test_default_qwen_generators_receive_structured_sources_for_new_knowledge(mo
     assert payload["fact_format"] == TRIPLE_SCHEMA
     assert payload["source_facts"][0]["object"] == "red brick"
     source_ref = "existing:text" if mode == "image" else "existing:image_summary"
-    assert source_ref in {item["evidence_id"] for item in payload["source_evidence"]}
+    if mode == "image":
+        assert source_ref in {item["evidence_id"] for item in payload["source_evidence"]}
+    else:
+        assert "source_evidence" not in payload
     assert "claim" not in payload["source_facts"][0]
     candidates = result["relation_alternation_generation"][mode + "_candidates"]
     for body, candidate in zip(requests, candidates, strict=True):

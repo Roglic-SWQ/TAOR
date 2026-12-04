@@ -10,7 +10,7 @@ from typing import Any
 
 from mmkgc.ranking.contracts import freeze_value
 from mmkgc.ranking.image_input import ImageInput
-from mmkgc.observation import validate_verification_targets
+from mmkgc.observation import validate_verification_targets, validate_repair_targets
 from mmkgc.plan_schema import FACT_GROUNDED_SCHEMAS as CANDIDATE_PLAN_SCHEMAS, FACT_SELECTION_SCHEMA
 
 
@@ -39,6 +39,7 @@ _PROFILE_FIELDS = (
 )
 _KEY_ATTRIBUTE_FIELDS = frozenset({"attribute", "attribute_type", "source", "evidence"})
 _RELATION_FACT_FIELDS = (
+    "claim", "observation_scope", "image_observation",
     "fact_id", "source_fact_refs", "evidence_refs", "evidence_match_score", "source_modalities",
     "selection_source", "selected_role", "source_plan_id",
     "relation",
@@ -81,6 +82,7 @@ _RELATION_FACT_FIELDS = (
     "uncertain",
 )
 _SUPPORTED_FACT_FIELDS = (
+    "claim", "observation_scope", "image_observation",
     "fact_id", "source_fact_refs", "evidence_refs", "evidence_match_score", "source_modalities",
     "selection_source", "selected_role", "source_plan_id",
     "fact",
@@ -176,6 +178,9 @@ _CONSTRAINT_FIELDS = (
 )
 _CONSTRAINT_BUCKETS = ("must_include", "should_include", "context_only", "avoid")
 _CANDIDATE_FIELDS = (
+    "positive_prompt", "negative_prompt",
+    "reflection_kind", "expression_target", "image_text_edit", "image_text_verification",
+    "repair_targets",
     "plan_schema_version", "source_plan_id", "source_fact_refs", "focus",
     "candidate_id",
     "source_candidate_id",
@@ -721,10 +726,40 @@ def _sanitize_candidate(value: Any, modality: str) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key in _CANDIDATE_FIELDS:
         item = value.get(key)
-        if key == "target_modality":
+        if key in {"positive_prompt", "negative_prompt"}:
+            # Keep actual image-generation input separate from KG evidence and
+            # generated visual observations. Text prompts remain excluded.
+            if modality == "image" and isinstance(item, str):
+                result[key] = _exact_string(item)
+        elif key == "target_modality":
             result[key] = modality
         elif key == "verification_targets" and item is not None:
             result[key] = validate_verification_targets(item)
+        elif key == "repair_targets" and item is not None:
+            result[key] = validate_repair_targets(item)
+        elif key == "image_text_edit" and item is not None and modality == "image":
+            from mmkgc.image_text_edit import validate_text_plan
+            result[key] = validate_text_plan(item)
+        elif key == "image_text_verification" and item is not None and modality == "image":
+            result[key] = _thaw_json(_require_mapping("candidate.image_text_verification", item))
+        elif key == "expression_target" and item is not None and modality == "image":
+            from mmkgc.ranking.image_expression_review import PLAN_FIELDS, OPTIONAL_PLAN_FIELDS, validate_edit_region
+            target = _require_mapping("candidate.expression_target", item)
+            if not PLAN_FIELDS <= set(target) or set(target) - PLAN_FIELDS - OPTIONAL_PLAN_FIELDS:
+                raise ValueError("expression_target must contain exactly the visual plan fields")
+            strings = {field: _clean_string(target[field])
+                       for field in PLAN_FIELDS - {"confidence", "evidence_refs"}}
+            refs = _strict_provenance_sequence(target["evidence_refs"])
+            confidence = target["confidence"]
+            if (any(text is None for text in strings.values()) or refs is None
+                    or type(confidence) not in {float, int} or not math.isfinite(confidence)
+                    or not 0 <= confidence <= 1 or target["before_status"] not in {"missing", "partial"}):
+                raise ValueError("invalid expression_target fields")
+            result[key] = {**strings, "evidence_refs": list(refs), "confidence": confidence}
+            if target.get("edit_region") is not None:
+                result[key]["edit_region"] = validate_edit_region(target["edit_region"])
+        elif key == "reflection_kind" and item == "expression" and modality == "image":
+            result[key] = item
         elif key in _CANDIDATE_STRING_FIELDS:
             if (text := _clean_string(item)) is not None:
                 result[key] = text

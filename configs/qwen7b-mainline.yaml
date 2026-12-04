@@ -8,4 +8,9 @@ inference:
   max_token: 4096
   image_prompt_max_token: 384
   temperature: 0.0
+  text_temperature: 0.5
+  text_top_p: 0.9
+  text_use_plan: false
+  image_prompt_temperature: 0.3
+  image_prompt_top_p: 0.9
   stage3_max_concurrency: 3
