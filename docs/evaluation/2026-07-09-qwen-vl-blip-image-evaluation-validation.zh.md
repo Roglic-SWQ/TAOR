@@ -21,9 +21,9 @@ existing CLIP image quality summary = present
 ## 运行命令
 
 ```bash
-cd /mnt/data/LRJ/Knowledge-Bridger-main/MMKGC
+cd /mnt/data/LRJ/MMKGC
 
-/home/lirunjin/miniconda3/envs/kb/bin/python -m mmkgc.evaluate \
+/mnt/data/LRJ/envs/kb/bin/python -m mmkgc.evaluate \
   --run-dir outputs/qwen_sdxl_clip_joint_smoke_20260709 \
   --image-quality-evaluator clip-local \
   --clip-model-name ViT-B/32 \

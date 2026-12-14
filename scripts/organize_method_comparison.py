@@ -8,12 +8,12 @@ import shutil
 from pathlib import Path
 
 
-ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_MMKGC_RUN = ROOT / "MMKGC/outputs/mkgw_image_test_50_20261014_fixed2"
-DEFAULT_LEGACY_RUN = ROOT / "MMKGC/baselines/legacy_kb_mkgw_50/knowledge-generation"
-DEFAULT_LEGACY_RESCORE = ROOT / "MMKGC/outputs/legacy_kb_mkgw_50_mmkgc_clip_blip"
-DEFAULT_MANIFEST = ROOT / "MMKGC/baselines/legacy_kb_mkgw_50/entity_manifest.json"
-DEFAULT_OUTPUT = ROOT / "MMKGC/outputs/mkgw_image_comparison_50"
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_MMKGC_RUN = ROOT / "outputs/mkgw_image_test_50_20261014_fixed2"
+DEFAULT_LEGACY_RUN = ROOT / "baselines/legacy_kb_mkgw_50/knowledge-generation"
+DEFAULT_LEGACY_RESCORE = ROOT / "outputs/legacy_kb_mkgw_50_mmkgc_clip_blip"
+DEFAULT_MANIFEST = ROOT / "baselines/legacy_kb_mkgw_50/entity_manifest.json"
+DEFAULT_OUTPUT = ROOT / "outputs/mkgw_image_comparison_50"
 
 
 def load_json(path):

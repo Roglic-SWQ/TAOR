@@ -15,6 +15,19 @@ from uuid import uuid4
 from urllib.parse import urlsplit
 
 from mmkgc.adapters.qwen import QwenConfig
+from mmkgc.stages.candidate_planning import (
+    PLAN_SCHEMA as CANDIDATE_PLAN_SCHEMA, candidate_plan_prompt, candidate_plan_schema,
+    apply_candidate_plans, parse_candidate_response,
+    FACT_SELECTION_SCHEMA, FACT_SELECTION_PROMPT_VERSION,
+    fact_selection_prompt, fact_selection_schema, apply_fact_selection, planning_facts,
+)
+from mmkgc.adapters.fact_selection_repair import (
+    REPAIR_VERSION as FACT_SELECTION_REPAIR_VERSION, build_fact_selection_repair,
+)
+from mmkgc.adapters.fact_selection_review import (
+    REVIEW_VERSION as FACT_SELECTION_REVIEW_VERSION, FactSelectionReviewIncomplete,
+    apply_selection_review, selection_review_request, selection_review_trigger,
+)
 from mmkgc.adapters.qwen_stage2_repair import (
     REPAIR_VERSION as QWEN_REPAIR_VERSION, TASK_MARKER, merge_targeted_response, targeted_repair_tasks,
 )
@@ -53,6 +66,37 @@ QWEN_STAGE2_SYSTEM = (
     'When validator errors are supplied, fix ALL errors and return a complete replacement. '
     'Preserve any explicitly frozen roles/status/anchors. Never copy feedback metadata into the output.'
 )
+
+
+class Stage2InputTooLongError(ValueError):
+    """Local Qwen input needs a smaller planning view before it can be sent."""
+
+    def __init__(self, input_tokens: int, max_model_len: int, minimum_output_tokens: int) -> None:
+        self.input_tokens = input_tokens
+        self.max_model_len = max_model_len
+        self.minimum_output_tokens = minimum_output_tokens
+        super().__init__(
+            "Stage 2 input budget exceeded: "
+            f"{input_tokens} input tokens leave fewer than {minimum_output_tokens} output tokens "
+            f"in a {max_model_len}-token context"
+        )
+
+
+def _smaller_stage2_view(knowledge: dict[str, Any], mode: str) -> dict[str, Any] | None:
+    facts = planning_facts(knowledge)
+    if len(facts) <= 1:
+        return None
+    next_count = max(1, len(facts) // 2)
+    view = deepcopy(knowledge)
+    selection = deepcopy(view.get("relevance_selection", {}))
+    selection.update(
+        target_modality=mode,
+        selected_fact_ids=[fact["fact_id"] for fact in facts[:next_count]],
+        fact_budget=next_count,
+        catalog_fact_count=len(view.get("relation_facts", facts)),
+    )
+    view["relevance_selection"] = selection
+    return view
 
 
 def _qwen_planning_messages(messages: list[dict[str, str]], schema: dict[str, Any]) -> list[dict[str, str]]:
@@ -110,7 +154,14 @@ class OpenAICompatibleRelationPlanner:
         self, config: QwenConfig, timeout_seconds: float = 60.0, *, max_contract_repairs: int = 2,
         max_transport_retries: int = 1, retry_backoff_seconds: float = 1.0,
         stage_timeout_seconds: float = 300.0,
+        max_selected_facts: int = 64, selection_schema: str = FACT_SELECTION_SCHEMA,
     ) -> None:
+        if type(max_selected_facts) is not int or max_selected_facts <= 0:
+            raise ValueError("max_selected_facts must be a positive integer")
+        if selection_schema not in {FACT_SELECTION_SCHEMA, CANDIDATE_PLAN_SCHEMA}:
+            raise ValueError("unknown Stage 2 selection schema")
+        self.max_selected_facts = max_selected_facts
+        self.selection_schema = selection_schema
         if type(max_contract_repairs) is not int or max_contract_repairs < 0:
             raise ValueError("max_contract_repairs must be a nonnegative integer")
         if type(max_transport_retries) is not int or max_transport_retries < 0:
@@ -143,13 +194,16 @@ class OpenAICompatibleRelationPlanner:
 
     @property
     def prompt_version(self) -> str:
-        return QWEN_PROMPT_VERSION if self.uses_local_qwen else PROMPT_VERSION
+        return self.selection_schema
 
     def _complete(self, messages: list[dict[str, str]], schema: dict[str, Any]) -> str:
+        context = self._request_context.get() or {}
+        event = context.get('event', {})
+        candidate_format = bool({'candidates', 'selected_fact_ids', 'fact_decisions'} & schema.get('properties', {}).keys())
         payload = {
             "model": self.config.model_name,
             "messages": (_qwen_planning_messages(messages, schema)
-                         if self.uses_local_qwen and TASK_MARKER not in schema else messages),
+                         if self.uses_local_qwen and not candidate_format and TASK_MARKER not in schema else messages),
             "temperature": 0.0,
             "max_tokens": self.config.max_token if self.uses_local_qwen else max(4096, self.config.max_token),
             "response_format": {"type": "json_schema", "json_schema": {
@@ -161,19 +215,23 @@ class OpenAICompatibleRelationPlanner:
             # Use the same normal generation path as Stage 0/1; this vLLM's constrained decoder is slow.
             payload.pop('response_format')
             payload['repetition_penalty'] = 1.05
+            # Constrain syntax only after a failed model response. Keep the
+            # fast initial generation path; never compile the large global schema.
+            if event.get('contract_attempt', 0) > 0:
+                from mmkgc.adapters.json_contract import local_relation_json_schema
+                payload['guided_json'] = deepcopy(schema) if candidate_format else local_relation_json_schema()
+                payload['guided_decoding_backend'] = 'lm-format-enforcer'
             if TASK_MARKER in schema and 'properties' in schema:
                 # Constrain only the tiny focused reply, never the global Stage 2 anyOf schema.
                 payload['guided_json'] = {k: deepcopy(v) for k, v in schema.items() if k != TASK_MARKER}
                 payload['guided_decoding_backend'] = 'lm-format-enforcer'
         import httpx
 
-        context = self._request_context.get() or {}
-        event = context.get('event', {})
         timeout = context.get('timeout', self.timeout_seconds)
         event['request_bytes'] = len(json.dumps(payload).encode('utf-8'))
         event['response_format'] = payload.get('response_format', {}).get('type', 'text')
         if 'guided_json' in payload:
-            event['response_format'] = 'targeted_guided_json'
+            event['response_format'] = 'targeted_guided_json' if TASK_MARKER in schema else 'syntax_guided_json'
         if self.uses_local_qwen:
             event['output_contract_prompt'] = payload['messages'][-1]['content']
             event['targeted_repair_kind'] = schema.get(TASK_MARKER)
@@ -192,11 +250,16 @@ class OpenAICompatibleRelationPlanner:
                             raise HTTPError(token_url, token_response.status_code, 'Stage 2 tokenization error', token_response.headers, None)
                         tokens = token_response.json()
                         available = tokens['max_model_len'] - tokens['count']
-                        if available <= 0:
-                            raise ValueError('Stage 2 input exceeds local Qwen context window')
-                        payload['max_tokens'] = min(payload['max_tokens'], available)
+                        minimum_output_tokens = int(event.get('minimum_output_tokens', 512))
                         event.update(input_tokens=tokens['count'], max_model_len=tokens['max_model_len'],
-                                     max_output_tokens=payload['max_tokens'], request_bytes=len(json.dumps(payload).encode('utf-8')))
+                                     available_output_tokens=available,
+                                     minimum_output_tokens=minimum_output_tokens)
+                        if available < minimum_output_tokens:
+                            raise Stage2InputTooLongError(
+                                tokens['count'], tokens['max_model_len'], minimum_output_tokens)
+                        payload['max_tokens'] = min(payload['max_tokens'], available)
+                        event.update(max_output_tokens=payload['max_tokens'],
+                                     request_bytes=len(json.dumps(payload).encode('utf-8')))
                     response = await client.post(self.config.base_url.rstrip('/') + '/chat/completions',
                         json=payload, headers={'Authorization': f'Bearer {self.config.api_key}',
                                              'X-Client-Request-ID': event.get('local_request_id', uuid4().hex)})
@@ -235,6 +298,8 @@ class OpenAICompatibleRelationPlanner:
                 call['transport_retries'] += 1
             event = {'local_request_id': uuid4().hex, 'contract_attempt': contract_attempt,
                      'network_attempt': attempt + 1, 'timeout_seconds': min(self.timeout_seconds, remaining),
+                     'request_kind': call.get('active_request_kind', 'selection'),
+                     'minimum_output_tokens': call.get('active_minimum_output_tokens', 512),
                      'started_at': datetime.now(timezone.utc).isoformat(timespec='seconds')}
             call['network_attempts'].append(event)
             token = self._request_context.set({'timeout': event['timeout_seconds'], 'event': event})
@@ -275,7 +340,185 @@ class OpenAICompatibleRelationPlanner:
                 event.setdefault('latency_ms', int((time.perf_counter() - tick) * 1000))
                 self._request_context.reset(token)
 
+    def _review_fact_selection(self, label, knowledge, response, trigger, call, deadline):
+        system, prompt, schema = selection_review_request(
+            label, knowledge, self.max_selected_facts, trigger)
+        review = {"review_version": FACT_SELECTION_REVIEW_VERSION, "trigger": trigger,
+                  "status": "in_progress", "system_prompt": system, "prompt": prompt,
+                  "original_selection": deepcopy(response)}
+        call["selection_review"] = review
+        call["selection_review_requests"] = 1
+        call["active_request_kind"] = "selection_review"
+        try:
+            raw = self._complete_with_retries(
+                [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+                schema, call, 1, deadline)
+            review["response_text"] = raw
+            if time.perf_counter() >= deadline:
+                raise TimeoutError("Stage 2 selection review exceeded the total time budget")
+            parsed = parse_candidate_response(raw)
+            result, explanation = apply_selection_review(label, knowledge, parsed, self.max_selected_facts)
+            selection = result["fine_grained_relation_selection"]
+            decision = {key: selection[key] for key in ("status", "selected_fact_ids")}
+            review.update(status="completed", decision=deepcopy(decision), **explanation)
+            result["fine_grained_relation_selection"]["selection_review"] = {
+                key: deepcopy(review[key]) for key in (
+                    "review_version", "trigger", "status", "reason", "rejected_facts", "fact_decisions")}
+            call.update(response_text=json.dumps(decision, ensure_ascii=False),
+                        selection_review_status="completed")
+            return result
+        except Exception as exc:
+            review.update(status="incomplete", error_type=type(exc).__name__, error_message=str(exc))
+            if isinstance(exc, RelationPlanValidationError):
+                review["validation_errors"] = deepcopy(exc.errors)
+            call["selection_review_status"] = "incomplete"
+            if isinstance(exc, Stage2InputTooLongError):
+                raise
+            if isinstance(exc, FactSelectionReviewIncomplete):
+                raise
+            raise FactSelectionReviewIncomplete("Stage 2 selection review incomplete: " + str(exc)) from exc
+        finally:
+            call.pop("active_request_kind", None)
+
     def plan(self, record: Any, missing_mode: str, knowledge: dict[str, Any], candidate_budget: int) -> dict[str, Any]:
+        if missing_mode not in {"text", "image"}:
+            raise ValueError("missing_mode must be one of: text, image")
+        shared = self.selection_schema == FACT_SELECTION_SCHEMA
+        call = {
+            "stage": "stage2_selection", "provider": self.planner_name,
+            "model_name": self.config.model_name,
+            "prompt_version": self.prompt_version, "response_schema_version": self.selection_schema,
+            **({"max_selected_facts": self.max_selected_facts,
+                "selection_prompt_version": FACT_SELECTION_PROMPT_VERSION,
+                "selection_repair_version": FACT_SELECTION_REPAIR_VERSION} if shared else {}),
+            "ground_truth_used": False, "network_attempts": [], "transport_retries": 0,
+            "stage_timeout_seconds": self.stage_timeout_seconds, "validation_attempts": [],
+            "input_budget_reductions": [],
+            "planning_fact_count_original": len(planning_facts(knowledge)),
+        }
+        if shared and missing_mode == "text":
+            call.update(selection_review_version=FACT_SELECTION_REVIEW_VERSION,
+                        selection_review_request_limit=1, selection_review_requests=0)
+        started = time.perf_counter()
+        view = knowledge
+        try:
+            while True:
+                system, prompt = (fact_selection_prompt(record.label, missing_mode, view, self.max_selected_facts)
+                                  if shared else candidate_plan_prompt(record.label, missing_mode, view, candidate_budget))
+                schema = (fact_selection_schema(view, self.max_selected_facts)
+                          if shared else candidate_plan_schema(view, candidate_budget))
+                messages = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
+                view_fact_count = len(planning_facts(view))
+                call.update(prompt=prompt, system_prompt=system,
+                            planning_fact_count_sent=view_fact_count)
+                seen = set()
+                previous_legal_choices = []
+                request_messages = messages
+                reduced_view = False
+                for attempt in range(self.max_contract_repairs + 1):
+                    call["contract_repair_retries"] = attempt
+                    required_output = (512 if shared else
+                                       min(max(512, self.config.max_token), 256 + 64 * view_fact_count))
+                    call["active_minimum_output_tokens"] = required_output
+                    try:
+                        response = self._complete_with_retries(
+                            request_messages, schema, call, attempt, started + self.stage_timeout_seconds)
+                    except Stage2InputTooLongError as exc:
+                        smaller_view = _smaller_stage2_view(view, missing_mode)
+                        next_count = len(planning_facts(smaller_view)) if smaller_view is not None else None
+                        call["input_budget_reductions"].append({
+                            "facts_sent": view_fact_count,
+                            "next_fact_count": next_count,
+                            "input_tokens": exc.input_tokens,
+                            "max_model_len": exc.max_model_len,
+                            "minimum_output_tokens": exc.minimum_output_tokens,
+                        })
+                        if smaller_view is None:
+                            raise
+                        view = smaller_view
+                        reduced_view = True
+                        break
+                    finally:
+                        call.pop("active_minimum_output_tokens", None)
+
+                    call["response_text"] = response
+                    parsed = None
+                    try:
+                        parsed = parse_candidate_response(response)
+                    except (ValueError, TypeError) as exc:
+                        errors = [{"code": "invalid_json", "path": "", "message": str(exc)}]
+                        fingerprint = response.strip()
+                    else:
+                        fingerprint = json.dumps(parsed, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+                        try:
+                            result = (apply_fact_selection(view, parsed, missing_mode, self.max_selected_facts)
+                                      if shared else apply_candidate_plans(view, parsed, missing_mode, candidate_budget))
+                        except RelationPlanValidationError as exc:
+                            errors = exc.errors
+                        else:
+                            call["validation_attempts"].append({"attempt": attempt, "response_text": response, "errors": []})
+                            if shared:
+                                trigger = selection_review_trigger(view, parsed, missing_mode, record.label)
+                                if trigger:
+                                    try:
+                                        result = self._review_fact_selection(record.label, view, parsed, trigger,
+                                                                             call, started + self.stage_timeout_seconds)
+                                    except Stage2InputTooLongError as exc:
+                                        smaller_view = _smaller_stage2_view(view, missing_mode)
+                                        next_count = len(planning_facts(smaller_view)) if smaller_view is not None else None
+                                        call["input_budget_reductions"].append({
+                                            "request_kind": "selection_review",
+                                            "facts_sent": view_fact_count,
+                                            "next_fact_count": next_count,
+                                            "input_tokens": exc.input_tokens,
+                                            "max_model_len": exc.max_model_len,
+                                            "minimum_output_tokens": exc.minimum_output_tokens,
+                                        })
+                                        if smaller_view is None:
+                                            raise
+                                        view = smaller_view
+                                        reduced_view = True
+                                        break
+                            if reduced_view:
+                                break
+                            call.update(status="applied", validation_errors=[])
+                            return result
+                    call["validation_attempts"].append({"attempt": attempt, "response_text": response, "errors": errors})
+                    call["validation_errors"] = errors
+                    if fingerprint in seen or attempt == self.max_contract_repairs:
+                        call["contract_repair_stopped_reason"] = (
+                            "repeated_invalid_response" if fingerprint in seen else "repair_limit_reached")
+                        raise RelationPlanValidationError(errors)
+                    seen.add(fingerprint)
+                    if shared:
+                        repair = build_fact_selection_repair(view, parsed, errors,
+                            self.max_selected_facts, previous_legal_choices)
+                        previous_legal_choices = repair["previous_legal_choices"]
+                        request_messages = [*messages, {"role": "user", "content": repair["prompt"]}]
+                        call.setdefault("selection_repairs", []).append({
+                            "attempt": attempt + 1, "error_counts": repair["error_counts"],
+                            "previous_legal_choices": list(previous_legal_choices), "prompt": repair["prompt"]})
+                    else:
+                        request_messages = [*messages, {"role": "user", "content":
+                            "Correct these validation errors using the original source input. Return the complete "
+                            "status/candidates object only. Do not add facts or change evidence.\n" +
+                            json.dumps(errors, ensure_ascii=False)}]
+                if reduced_view:
+                    continue
+                raise RuntimeError("Stage 2 selection loop ended without a result")
+        except Exception as exc:
+            call.update(status="failed", error_type=type(exc).__name__, error_message=str(exc))
+            setattr(exc, "model_call", call)
+            raise
+        finally:
+            call["latency_ms"] = int((time.perf_counter() - started) * 1000)
+            if self.config.api_key:
+                sanitized = json.loads(json.dumps(call, ensure_ascii=False).replace(self.config.api_key, "[REDACTED]"))
+                call.clear()
+                call.update(sanitized)
+            self.calls.append(call)
+
+    def _plan_legacy(self, record: Any, missing_mode: str, knowledge: dict[str, Any], candidate_budget: int) -> dict[str, Any]:
         system, prompt = selection_prompt(record.label, missing_mode, knowledge, candidate_budget)
         call = {
             "stage": "stage2_selection", "provider": self.planner_name,
@@ -391,5 +634,15 @@ class OpenAICompatibleRelationPlanner:
             self.calls.append(call)
 
 
-# Preserve existing imports and external Python API callers.
+class LegacyRelationPlanner(OpenAICompatibleRelationPlanner):
+    """Explicit old-protocol replay; new mainline tasks never use this path."""
+
+    @property
+    def prompt_version(self) -> str:
+        return QWEN_PROMPT_VERSION if self.uses_local_qwen else PROMPT_VERSION
+
+    plan = OpenAICompatibleRelationPlanner._plan_legacy
+
+
+# Preserve the public alias; both names now default to the simple protocol.
 GPT4oMiniRelationPlanner = OpenAICompatibleRelationPlanner

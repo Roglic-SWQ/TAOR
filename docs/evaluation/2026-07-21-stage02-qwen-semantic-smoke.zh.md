@@ -9,8 +9,8 @@
 最终验收 run：
 
 ```bash
-cd /mnt/data/LRJ/Knowledge-Bridger-main/MMKGC
-/home/lirunjin/miniconda3/envs/kb/bin/python -m mmkgc.run \
+cd /mnt/data/LRJ/MMKGC
+/mnt/data/LRJ/envs/kb/bin/python -m mmkgc.run \
   --dataset-dir datasets/MKG-W \
   --missing-mode both \
   --limit 5 \

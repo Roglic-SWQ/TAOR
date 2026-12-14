@@ -10,16 +10,25 @@ from __future__ import annotations
 
 import json
 import math
+import time
+from contextvars import ContextVar
+from copy import deepcopy
 from collections.abc import Callable
 from typing import Any, Protocol
 
 from mmkgc.data import EntityRecord
 from mmkgc.generation_prompts import PROMPT_PROFILES, PROMPT_VERSION, QWEN_PROMPT_VERSION
 from mmkgc.stages.selection import _assign_candidate_quotas
+from mmkgc.stages.coarse import sync_stage0_decisions
+from mmkgc.stages.evidence_sampling import compact_stage0_evidence
 
 
 class SemanticStageParseError(ValueError):
     """Raised when a semantic stage response violates the JSON contract."""
+
+
+class SourceExtractionRetryNeeded(SemanticStageParseError):
+    """A source chunk must be re-extracted in smaller, complete requests."""
 
 
 class StageSemanticPlanner(Protocol):
@@ -73,10 +82,13 @@ STAGE1_TEXT_VISUAL_PATCH_FIELDS = {
 _SEMANTIC_TARGET_TEXT_LIMIT = 1600
 _SEMANTIC_NEIGHBOR_DESCRIPTION_LIMIT = 320
 _SEMANTIC_PROMPT_TRUNCATION_MARKER = "\n...[truncated for semantic prompt]..."
+KNOWLEDGE_REQUEST_CONTEXT = ContextVar("knowledge_request_context", default=None)
 
 
 class StrictJsonStagePlanner:
     """Strict-JSON semantic planner for the fixed MMKGC mainline."""
+
+    knowledge_schema = "grounded_triples_v2"
 
     def __init__(
         self,
@@ -85,6 +97,11 @@ class StrictJsonStagePlanner:
         planner_name: str = "strict-json-stage-planner",
         prompt_profile: str = PROMPT_VERSION,
         max_knowledge_repairs: int = 2,
+        targeted_knowledge_repairs: bool = False,
+        source_bound_text_extraction: bool = False,
+        source_bound_identity: bool = False,
+        source_fact_validation: bool = False,
+        knowledge_stage_timeout_seconds: float = 180.0,
     ) -> None:
         if not isinstance(prompt_profile, str) or prompt_profile not in PROMPT_PROFILES:
             raise ValueError(f"prompt_profile must be one of {PROMPT_PROFILES}")
@@ -94,6 +111,14 @@ class StrictJsonStagePlanner:
         self.planner_name = planner_name
         self.prompt_version = prompt_profile
         self.max_knowledge_repairs = max_knowledge_repairs
+        if (isinstance(knowledge_stage_timeout_seconds, bool)
+                or not math.isfinite(knowledge_stage_timeout_seconds) or knowledge_stage_timeout_seconds <= 0):
+            raise ValueError("knowledge_stage_timeout_seconds must be finite and positive")
+        self.targeted_knowledge_repairs = targeted_knowledge_repairs
+        self.source_bound_text_extraction = source_bound_text_extraction
+        self.source_bound_identity = source_bound_identity
+        self.source_fact_validation = source_fact_validation
+        self.knowledge_stage_timeout_seconds = knowledge_stage_timeout_seconds
         self.calls: list[dict[str, Any]] = []
 
     def refine_coarse(
@@ -126,6 +151,32 @@ class StrictJsonStagePlanner:
         from mmkgc.stages.modeling import build_knowledge_input, apply_knowledge_response
 
         inputs = build_knowledge_input(record, missing_mode, coarse)
+        if self.source_bound_text_extraction:
+            from mmkgc.adapters.source_text_triples import text_source_batches, source_text_task
+            if source_text_task(inputs) is not None:
+                from mmkgc.adapters.image_batches import merge_image_batches
+                parent = KNOWLEDGE_REQUEST_CONTEXT.get() or {}
+                deadline = min(parent.get("deadline", float("inf")),
+                               time.perf_counter() + self.knowledge_stage_timeout_seconds)
+                token = KNOWLEDGE_REQUEST_CONTEXT.set({**parent, "deadline": deadline})
+                try:
+                    if self.source_bound_identity:
+                        inputs["identity_grounding"] = self._ground_text_identity(inputs)
+                    if self.source_fact_validation:
+                        inputs["_source_fact_original_text"] = source_text_task(inputs).text
+                    batches = text_source_batches(inputs)
+                    results = [self._refine_text_batch(record, missing_mode, batch) for batch in batches]
+                    result = merge_image_batches(inputs, results)
+                    if self.source_fact_validation:
+                        from mmkgc.adapters.source_fact_validation import require_source_fact_validation
+                        require_source_fact_validation(result)
+                    if "identity_grounding" in inputs:
+                        from mmkgc.adapters.entity_identity import require_identity_grounding
+                        result["identity_grounding"] = deepcopy(inputs["identity_grounding"])
+                        require_identity_grounding(result, record)
+                    return result
+                finally:
+                    KNOWLEDGE_REQUEST_CONTEXT.reset(token)
         return self._refine(
             "stage1_knowledge",
             record,
@@ -133,6 +184,221 @@ class StrictJsonStagePlanner:
             inputs,
             lambda response: apply_knowledge_response(inputs, response),
         )
+
+    def _ground_text_identity(self, inputs):
+        if getattr(self, "source_identity_mode", "definition_grammar") == "semantic":
+            from mmkgc.adapters.semantic_identity import ground_with_planner
+            return ground_with_planner(self, inputs)
+        from mmkgc.adapters.entity_identity import (
+            SCHEMA, IdentityGroundingError, ground_identity, identity_prompt,
+        )
+        from mmkgc.adapters.source_text_triples import parse_source_response
+        from mmkgc.stages.modeling import KnowledgeResponseValidationError, apply_knowledge_response
+
+        started = time.perf_counter()
+        parent = KNOWLEDGE_REQUEST_CONTEXT.get() or {}
+        call = {"stage": "stage1_identity", "prompt_version": SCHEMA,
+                "status": "pending", "network_attempts": [], "contract_repair_retries": 0,
+                "validation_attempts": [], "attempts": []}
+        token = KNOWLEDGE_REQUEST_CONTEXT.set({**parent, "call": call})
+        errors, grounding = None, None
+        try:
+            # Identity is a small prerequisite, with one targeted retry sharing
+            # the SAME total deadline as extraction. No recursive identity loop.
+            for attempt in range(min(1, self.max_knowledge_repairs) + 1):
+                if time.perf_counter() >= parent["deadline"]:
+                    raise TimeoutError("Stage 1 total time budget exhausted during identity grounding")
+                prompt = identity_prompt(inputs, errors=errors)
+                call["prompt"] = prompt
+                call["contract_repair_retries"] = attempt
+                response_text = self._complete(prompt)
+                call["response_text"] = response_text
+                event = {"prompt": prompt, "response_text": response_text}
+                call["attempts"].append(event)
+                if time.perf_counter() >= parent["deadline"]:
+                    raise TimeoutError("Stage 1 total time budget exhausted during identity grounding")
+                try:
+                    response, _ = parse_source_response(response_text)
+                    grounding = ground_identity(inputs, response)
+                    event["identity_grounding"] = deepcopy(grounding)
+                    if grounding["status"] == "resolved":
+                        call.update(status="applied", identity_grounding=deepcopy(grounding))
+                        return grounding
+                    errors = [{"code": "unresolved_target_identity", "path": "/identity",
+                               "message": grounding["reason"]}]
+                except (SemanticStageParseError, KnowledgeResponseValidationError) as exc:
+                    errors = getattr(exc, "errors", [{"code": "invalid_identity_json", "path": "/identity", "message": str(exc)}])
+                event["validation_errors"] = deepcopy(errors)
+                call["validation_attempts"].append({"attempt": attempt, "errors": deepcopy(errors)})
+            if grounding is None:
+                conflict = any(error.get("code") == "conflicting_source_identity" for error in errors or [])
+                grounding = {"schema_version": SCHEMA, "status": "conflict" if conflict else "insufficient_evidence",
+                    "target": deepcopy(inputs["entity"]), "primary_type": "entity",
+                    "core_identity": inputs["entity"]["label"], "identity_evidence": [],
+                    "related_mentions": [], "reason": "Conflicting type assertions in target definition." if conflict
+                    else "Identity extraction failed validation.", "validation_errors": errors}
+            call["identity_grounding"] = deepcopy(grounding)
+            error = IdentityGroundingError("Stage 1 target identity could not be grounded; dependent stages are blocked.")
+            # Preserve all supplied sources and KG facts in the failure artifact.
+            error.knowledge = apply_knowledge_response(inputs, {"entity_profile": {
+                "primary_type": "entity", "core_identity": inputs["entity"]["label"], "evidence_refs": []},
+                "extracted_triples": [], "uncertain_aspects": [{"aspect": "target_identity", "reason": grounding["reason"]}]})
+            error.knowledge["identity_grounding"] = deepcopy(grounding)
+            error.identity_grounding = deepcopy(grounding)
+            raise error
+        except Exception as exc:
+            call.update(status="failed", error_type=type(exc).__name__, error_message=str(exc))
+            exc.model_call = call
+            raise
+        finally:
+            call["latency_ms"] = int((time.perf_counter() - started) * 1000)
+            KNOWLEDGE_REQUEST_CONTEXT.reset(token)
+            self.calls.append(call)
+
+    def _review_source_facts(self, prompt, validate):
+        """Review in a separate request, with bounded format repair and the Stage 1 deadline."""
+        from urllib.error import URLError
+        from mmkgc.adapters.source_fact_validation import REVIEW_SCHEMA
+        from mmkgc.adapters.source_text_triples import parse_source_response
+
+        parent = KNOWLEDGE_REQUEST_CONTEXT.get() or {}
+        call = {"stage": "stage1_source_fact_review", "prompt_version": REVIEW_SCHEMA,
+                "prompt": prompt, "status": "pending", "network_attempts": [],
+                "contract_repair_retries": 0, "attempts": []}
+        token = KNOWLEDGE_REQUEST_CONTEXT.set({**parent, "call": call})
+        started = time.perf_counter()
+        count, message = 0, "Source support review was not completed."
+        try:
+            for attempt in range(min(1, self.max_knowledge_repairs) + 1):
+                if time.perf_counter() >= parent["deadline"]:
+                    message = "Stage 1 total time budget exhausted before source support review."
+                    break
+                call["contract_repair_retries"] = attempt
+                request_prompt = prompt if attempt == 0 else (
+                    "Repair only review JSON against the unchanged original input. Previous validation error: "
+                    + message + "\n" + prompt)
+                event = {"prompt": request_prompt}
+                call["attempts"].append(event)
+                count += 1
+                try:
+                    raw = self._complete(request_prompt)
+                    call["response_text"] = event["response_text"] = raw
+                    if time.perf_counter() >= parent["deadline"]:
+                        raise TimeoutError("Stage 1 total time budget exhausted during source support review.")
+                    response, _ = parse_source_response(raw)
+                    records = validate(response)
+                except (TimeoutError, ConnectionError, URLError) as exc:
+                    message = str(exc) or type(exc).__name__
+                    event.update(error_type=type(exc).__name__, error_message=message)
+                    break
+                except ValueError as exc:
+                    message = str(exc)
+                    event.update(error_type=type(exc).__name__, error_message=message)
+                    prompt = getattr(exc, 'repair_prompt', prompt)
+                    continue
+                call.update(status="applied", reviews=deepcopy(records))
+                return records, count, None
+            call.update(status="failed", error_message=message)
+            return None, count, message
+        finally:
+            call["latency_ms"] = int((time.perf_counter() - started) * 1000)
+            KNOWLEDGE_REQUEST_CONTEXT.reset(token)
+            self.calls.append(call)
+
+    def _refine_text_batch(self, record, missing_mode, inputs):
+        from mmkgc.stages.modeling import apply_knowledge_response
+        try:
+            return self._refine("stage1_knowledge", record, missing_mode, inputs,
+                lambda response: apply_knowledge_response(inputs, response))
+        except SourceExtractionRetryNeeded as exc:
+            from mmkgc.adapters.source_text_triples import (
+                MAX_SOURCE_RECOVERY_DEPTH, resplit_text_source_batch, source_text_task,
+            )
+            from mmkgc.adapters.image_batches import merge_image_batches
+            depth = inputs.get('text_extraction_batch', {}).get('recovery_depth', 0)
+            batches = resplit_text_source_batch(inputs) if depth < MAX_SOURCE_RECOVERY_DEPTH else []
+            exc.model_call['source_recovery'] = {
+                'reason': str(exc), 'status': 'resplitting' if batches else 'partial',
+                'max_depth': MAX_SOURCE_RECOVERY_DEPTH,
+                'batches': [deepcopy(batch['text_extraction_batch']) for batch in batches]}
+            frozen = getattr(exc, 'valid_source_response', None)
+            if not batches:
+                task = source_text_task(inputs)
+                span = inputs.get('text_extraction_batch', {})
+                unresolved = {
+                    'source_evidence_id': task.evidence_id,
+                    'source_char_start': span.get('source_char_start', 0),
+                    'source_char_end': span.get('source_char_end', len(task.text)),
+                    'recovery_depth': depth, 'reason': str(exc),
+                    'stop_reason': 'depth_limit' if depth >= MAX_SOURCE_RECOVERY_DEPTH else 'minimum_span',
+                }
+                result = self._preserve_text_recovery(inputs, frozen,
+                    rejected=getattr(exc, 'rejected_source_rows', ()), unresolved_spans=[unresolved])
+                exc.model_call.update(status='partial', source_extraction=deepcopy(result['source_extraction']))
+                exc.model_call['source_recovery']['preserved_valid_rows'] = result['source_extraction']['accepted_triple_count']
+                if 'source_fact_validation' in result:
+                    exc.model_call['source_fact_validation'] = deepcopy(result['source_fact_validation'])
+                return result
+            results = []
+            if frozen is not None:
+                preserved = self._preserve_text_recovery(inputs, frozen)
+                results.append(preserved)
+                exc.model_call['source_recovery']['preserved_valid_rows'] = preserved['source_extraction']['accepted_triple_count']
+            results.extend(self._refine_text_batch(record, missing_mode, batch) for batch in batches)
+            # For a single initial chunk, merge against its entire original
+            # catalogue, never against one child's shortened evidence text.
+            result = merge_image_batches(inputs, results)
+            partial = result.get('source_extraction', {}).get('status') == 'partial'
+            exc.model_call['source_recovery']['status'] = 'partial' if partial else 'recovered'
+            if partial:
+                exc.model_call.update(status='partial', source_extraction=deepcopy(result['source_extraction']))
+            return result
+
+    def _preserve_text_recovery(self, inputs, response, *, rejected=(), unresolved_spans=()):
+        """Keep validated rows and explicitly report uncovered original text spans."""
+        from mmkgc.adapters.source_text_triples import source_text_task, source_extraction_report
+        from mmkgc.stages.modeling import apply_knowledge_response, KnowledgeResponseValidationError
+
+        deadline = (KNOWLEDGE_REQUEST_CONTEXT.get() or {}).get('deadline', float('inf'))
+        if time.perf_counter() >= deadline:
+            raise TimeoutError('Stage 1 total time budget exhausted during source recovery')
+        task = source_text_task(inputs)
+        if response is None:
+            response = task.decode({
+                'entity_profile': {'primary_type': 'entity', 'core_identity': task.label},
+                'extracted_triples': [], 'uncertain_aspects': [],
+            })
+        else:
+            response = deepcopy(response)
+        rejected = deepcopy(list(rejected))
+        validator = None
+        if self.source_fact_validation:
+            from mmkgc.adapters.source_fact_validation import SourceFactValidator
+            validator = SourceFactValidator(task, inputs)
+            try:
+                validator.check(response, self._review_source_facts)
+            except KnowledgeResponseValidationError as exc:
+                indices = {int(error['path'].rsplit('/', 1)[1]) for error in exc.errors}
+                rejected.extend({'original_index': index, 'triple': deepcopy(response['extracted_triples'][index]),
+                    'errors': [deepcopy(error) for error in exc.errors
+                               if error['path'] == f'/extracted_triples/{index}']} for index in sorted(indices))
+                response['extracted_triples'] = [triple for index, triple in enumerate(response['extracted_triples'])
+                                                 if index not in indices]
+        if time.perf_counter() >= deadline:
+            raise TimeoutError('Stage 1 total time budget exhausted during source recovery')
+        for span in unresolved_spans:
+            response['uncertain_aspects'].append({'aspect': 'source_extraction_incomplete',
+                'reason': f"Original text span [{span['source_char_start']}, {span['source_char_end']}) "
+                          f"remains unresolved after bounded recovery: {span['reason']}"})
+        result = apply_knowledge_response(inputs, response)
+        if validator is not None:
+            result['source_fact_validation'] = validator.report()
+        report = source_extraction_report(task, response, inputs, rejected=rejected,
+                                          unresolved_spans=unresolved_spans)
+        result['source_extraction'] = report
+        result['semantic_refinement'] = _refinement_status(self.planner_name, 'stage1_knowledge',
+            report['status'], None, prompt_version=task.inputs()['schema'])
+        return result
 
     def refine_selection(
         self,
@@ -300,6 +566,10 @@ class StrictJsonStagePlanner:
         )
         return refined
 
+    def _targeted_knowledge_repair(self, inputs, response, errors):
+        from mmkgc.adapters.stage1_repair import targeted_knowledge_repair
+        return targeted_knowledge_repair(inputs, response, errors)
+
     def _refine_knowledge(
         self,
         prompt: str,
@@ -307,26 +577,109 @@ class StrictJsonStagePlanner:
         apply_response: Callable[[dict[str, Any]], dict[str, Any]],
     ) -> dict[str, Any]:
         from mmkgc.stages.modeling import KnowledgeResponseValidationError
+        from mmkgc.stages.triples import TRIPLE_SCHEMA, TRIPLE_SCHEMAS
+        triples = inputs.get("schema") in TRIPLE_SCHEMAS
+        source_task = None
+        if triples and self.source_bound_text_extraction:
+            from mmkgc.adapters.source_text_triples import source_text_task
+            source_task = source_text_task(inputs)
+            if source_task is not None:
+                prompt = source_task.prompt()
 
         call: dict[str, Any] = {
-            "stage": "stage1_knowledge", "prompt_version": self.prompt_version,
-            "knowledge_repair_version": "stage1_complete_fact_repair_v3",
+            "stage": "stage1_knowledge", "prompt_version": inputs["schema"] if triples else self.prompt_version,
+            "response_schema_version": inputs.get("schema"),
+            "knowledge_repair_version": "stage1_triple_source_repair_v1" if triples else "stage1_targeted_source_repair_v4",
             "prompt": prompt, "contract_repair_retries": 0, "validation_attempts": [],
+            "network_attempts": [], "stage_timeout_seconds": self.knowledge_stage_timeout_seconds,
         }
+        if source_task is not None:
+            from mmkgc.adapters.source_text_triples import SCHEMA, PATCH_KIND
+            call["prompt_version"] = SCHEMA
+            call["knowledge_repair_version"] = PATCH_KIND
+            if "text_extraction_batch" in inputs:
+                call["text_extraction_batch"] = deepcopy(inputs["text_extraction_batch"])
+        source_validator = None
+        if source_task is not None and self.source_fact_validation:
+            from mmkgc.adapters.source_fact_validation import SourceFactValidator
+            source_validator = SourceFactValidator(source_task, inputs)
+            apply_unchecked = apply_response
+            def apply_response(canonical):
+                source_validator.check(canonical, self._review_source_facts)
+                result = apply_unchecked(canonical)
+                result["source_fact_validation"] = source_validator.report()
+                return result
         seen: set[str] = set()
+        source_review = False
+        reviewed_source_items = set()
         request_prompt = prompt
+        repair_task = repair_base = None
+        response = None
+        started = time.perf_counter()
+        deadline = started + self.knowledge_stage_timeout_seconds
+        parent = KNOWLEDGE_REQUEST_CONTEXT.get() or {}
+        if "deadline" in parent:
+            deadline = min(deadline, parent["deadline"])
+        context = {key: parent[key] for key in ("image_input", "image_input_metadata", "image_description_model_call_ref",
+                   "media_inputs", "media_input_metadata", "media_description_model_call_refs",
+                   "image_description_model_call_refs", "image_extraction_batch") if key in parent}
+        for key in ("image_input_metadata", "image_description_model_call_ref", "media_input_metadata", "media_description_model_call_refs",
+                    "image_description_model_call_refs", "image_extraction_batch"):
+            if key in context:
+                call[key] = context[key]
+        token = KNOWLEDGE_REQUEST_CONTEXT.set({**context, "deadline": deadline, "call": call})
         try:
-            for attempt in range(self.max_knowledge_repairs + 1):
+            attempt, repair_limit = -1, self.max_knowledge_repairs
+            while attempt < repair_limit:
+                attempt += 1
+                if time.perf_counter() >= deadline:
+                    call["contract_repair_stopped_reason"] = "stage_time_budget_exhausted"
+                    raise TimeoutError("Stage 1 total time budget exhausted")
                 call["contract_repair_retries"] = attempt
                 response_text = self._complete(request_prompt)
+                if time.perf_counter() >= deadline:
+                    call["contract_repair_stopped_reason"] = "stage_time_budget_exhausted"
+                    raise TimeoutError("Stage 1 total time budget exhausted")
                 call["response_text"] = response_text
                 try:
-                    response = parse_strict_json_object(response_text)
-                    refined = apply_response(response)
+                    if source_task is not None and repair_task is None:
+                        from mmkgc.adapters.source_text_triples import source_response_recovery_reason
+                        reason = source_response_recovery_reason(response_text, call['network_attempts'])
+                        if reason:
+                            call['contract_repair_stopped_reason'] = reason
+                            call['validation_attempts'].append({'attempt': attempt,
+                                'response_text': response_text,
+                                'errors': [{'code': reason, 'path': '',
+                                            'message': 're-extract this original text span in smaller requests'}]})
+                            raise SourceExtractionRetryNeeded(reason)
+                    if repair_task is not None:
+                        from mmkgc.adapters.stage1_repair import merge_knowledge_repair
+                        if source_task is not None:
+                            from mmkgc.adapters.source_text_triples import merge_source_repair
+                            response, repair_info = merge_source_repair(repair_base, repair_task, response_text)
+                            call.setdefault('source_patch_results', []).append({'attempt': attempt, **repair_info})
+                            if source_review:
+                                from mmkgc.adapters.source_text_triples import source_item_key
+                                reviewed_source_items.update(source_item_key(item) for item in repair_info.get('replacement_items', []))
+                            if repair_info.get('normalizations'):
+                                call.setdefault("response_wrappers_removed", []).append(attempt)
+                        else:
+                            response = merge_knowledge_repair(repair_base, repair_task, response_text)
+                    elif source_task is not None:
+                        from mmkgc.adapters.source_text_triples import parse_source_response
+                        response, wrapper_removed = parse_source_response(response_text)
+                        if wrapper_removed:
+                            call.setdefault("response_wrappers_removed", []).append(attempt)
+                    else:
+                        response = parse_strict_json_object(response_text)
+                    canonical = source_task.decode(response) if source_task is not None else response
+                    refined = apply_response(canonical)
+                except SourceExtractionRetryNeeded:
+                    raise
                 except (SemanticStageParseError, KnowledgeResponseValidationError) as exc:
                     if isinstance(exc, KnowledgeResponseValidationError):
                         errors = exc.errors
-                    elif _should_attempt_contract_repair(exc, response_text):
+                    elif source_task is not None or _should_attempt_contract_repair(exc, response_text):
                         errors = [{"code": "invalid_json", "path": "", "message": str(exc)}]
                     else:
                         raise
@@ -335,49 +688,182 @@ class StrictJsonStagePlanner:
                                 contract_repair_error_type=type(exc).__name__)
                     call.setdefault("contract_repair_original_response_preview", _truncate_text(response_text, 4000))
                     call.setdefault("contract_repair_original_response_truncated", len(response_text) > 4000)
+                    if source_task is not None and repair_task is None and isinstance(exc, SemanticStageParseError):
+                        call['contract_repair_stopped_reason'] = 'invalid_json_resplit'
+                        raise SourceExtractionRetryNeeded('invalid_json_resplit') from exc
                     try:
-                        fingerprint = json.dumps(json.loads(response_text), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+                        # Compare the merged observation draft, so a field patch
+                        # that merely returns the same invalid row stops at once.
+                        fingerprint_value = (response if isinstance(response, dict) and ("observations" in response or source_validator is not None)
+                                             else json.loads(response_text))
+                        fingerprint = json.dumps(fingerprint_value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
                     except json.JSONDecodeError:
                         fingerprint = response_text.strip()
-                    first_syntax_repair_failed = (
-                        isinstance(exc, SemanticStageParseError) and attempt == 1
-                        and attempt < self.max_knowledge_repairs
-                    )
-                    if fingerprint in seen and not first_syntax_repair_failed:
+                    if fingerprint in seen:
                         call["contract_repair_stopped_reason"] = "repeated_invalid_response"
-                        raise
-                    if attempt == self.max_knowledge_repairs:
-                        call["contract_repair_stopped_reason"] = "repair_limit_reached"
+                    # Exhausted semantic repairs quarantine only rejected rows. A failed
+                    # reviewer cannot authorize a row, even when its reference is valid.
+                    if source_validator is not None:
+                        from mmkgc.adapters.source_fact_validation import ERROR_CODES
+                        if (errors and all(error["code"] in ERROR_CODES for error in errors)
+                                and (fingerprint in seen or attempt == repair_limit
+                                     or any(error["code"] == "source_fact_unverified" for error in errors))):
+                            rejected_indices = {int(error["path"].rsplit("/", 1)[1]) for error in errors}
+                            rejected = [{"original_index": index, "triple": deepcopy(response["extracted_triples"][index]),
+                                "errors": [deepcopy(error) for error in errors
+                                           if error["path"] == f"/extracted_triples/{index}"]}
+                                for index in sorted(rejected_indices)]
+                            accepted = deepcopy(response)
+                            accepted["extracted_triples"] = [triple for index, triple in enumerate(response["extracted_triples"])
+                                                            if index not in rejected_indices]
+                            canonical = source_task.decode(accepted)
+                            refined = apply_response(canonical)
+                            from mmkgc.adapters.source_text_triples import source_extraction_report
+                            report = source_extraction_report(source_task, accepted, inputs,
+                                call.get("source_patch_results", []), rejected)
+                            refined["source_extraction"] = deepcopy(report)
+                            refined["semantic_refinement"] = _refinement_status(self.planner_name,
+                                "stage1_knowledge", "partial", None, prompt_version=call["prompt_version"])
+                            call.update(status="partial", source_extraction=report,
+                                source_bound_response=deepcopy(accepted), response_text=json.dumps(canonical, ensure_ascii=False),
+                                contract_repair_stopped_reason="unsupported_text_facts_quarantined")
+                            return refined
+                    # Large source patches are split into at most three fields
+                    # per request. Allocate one request for each additional
+                    # batch, while retaining the original retry allowance.
+                    if source_task is not None and attempt == 0 and self.max_knowledge_repairs:
+                        from mmkgc.adapters.source_text_triples import targeted_source_repair
+                        initial_task = targeted_source_repair(source_task, response, errors)
+                        if initial_task is not None:
+                            repair_limit += max(0, math.ceil(len(initial_task.fields) / 3) - 1)
+                            call['source_patch_request_limit'] = repair_limit
+                    if source_task is not None and (source_review or fingerprint in seen or attempt == repair_limit):
+                        from mmkgc.adapters.source_text_triples import (
+                            MAX_SOURCE_REVIEWS, partition_source_rows, source_item_key, source_extraction_report, targeted_source_repair,
+                        )
+                        partition = partition_source_rows(source_task, response)
+                        semantic_row_errors = {'unrelated_triple', 'empty_triple_term'}
+                        if (partition is not None and partition[1] and self.max_knowledge_repairs
+                                and (source_review or all(error['code'] in semantic_row_errors for error in errors))):
+                            accepted, rejected = partition
+                            if not source_review:
+                                source_review = True
+                                call['source_review_trigger'] = 'repeated_invalid_response' if fingerprint in seen else 'repair_limit_reached'
+                                call.pop('contract_repair_stopped_reason', None)
+                                # One final decision per unresolved row, sharing the original deadline.
+                                review_count = min(MAX_SOURCE_REVIEWS, len(rejected))
+                                repair_limit = attempt + review_count
+                                call['source_review_request_limit'] = review_count
+                            review_errors = [error for item in rejected for error in item['errors']]
+                            review_task = targeted_source_repair(source_task, response, review_errors, max_fields=1,
+                                review=True, reviewed_items=reviewed_source_items)
+                            if review_task is not None and attempt < repair_limit:
+                                for path in review_task.fields:
+                                    if path.startswith('/extracted_triples/'):
+                                        reviewed_source_items.add(source_item_key(response['extracted_triples'][int(path.rsplit('/', 1)[1])]))
+                                repair_task, repair_base = review_task, deepcopy(response)
+                                request_prompt = review_task.prompt
+                                call.setdefault('targeted_repairs', []).append({'attempt': attempt + 1,
+                                    'fields': list(review_task.fields), 'fact_ids': [], 'prompt': request_prompt,
+                                    'kind': 'source_single_item_review'})
+                                call['contract_repair_prompt'] = request_prompt
+                                continue
+                            if accepted['extracted_triples']:
+                                canonical = source_task.decode(accepted)
+                                refined = apply_response(canonical)
+                                report = source_extraction_report(source_task, accepted, inputs,
+                                    call.get('source_patch_results', []), rejected)
+                                call.update(status='partial', source_extraction=report,
+                                    source_bound_response=deepcopy(accepted), response_text=json.dumps(canonical, ensure_ascii=False),
+                                    contract_repair_stopped_reason='unresolved_rows_preserved_separately')
+                                refined['source_extraction'] = deepcopy(report)
+                                refined['semantic_refinement'] = _refinement_status(self.planner_name,
+                                    'stage1_knowledge', 'partial', None, prompt_version=call['prompt_version'])
+                                return refined
+                            repair_limit = attempt
+                    if fingerprint in seen or attempt == repair_limit:
+                        call["contract_repair_stopped_reason"] = (
+                            'repeated_invalid_response' if fingerprint in seen else 'repair_limit_reached')
+                        if source_task is not None and all(error['code'] in {
+                                'invalid_source_response', 'invalid_repair_shape', 'invalid_repair_json',
+                                'repair_key_mismatch', 'duplicate_repair_key', 'invalid_json'} for error in errors):
+                            from mmkgc.adapters.source_text_triples import valid_source_rows
+                            recovery = SourceExtractionRetryNeeded('source_patch_format_repeated')
+                            recovery.valid_source_response = valid_source_rows(source_task, response)
+                            raise recovery from exc
                         raise
                     seen.add(fingerprint)
-                    if isinstance(exc, KnowledgeResponseValidationError) or attempt > 0:
-                        request_prompt = build_knowledge_contract_repair_prompt(
-                            inputs=inputs, errors=errors,
-                        )
-                    else:
-                        # Preserve the first syntax-repair request for each profile.
-                        repair = build_stage_repair_prompt(
-                            stage="stage1_knowledge", response_text=response_text, error=exc,
-                            prompt_profile=self.prompt_version,
-                        )
-                        request_prompt = prompt + "\nCorrect the response using the complete input above.\n" + repair
+                    # A malformed patch is retried against its unchanged base,
+                    # with the latest errors instead of an identical request.
+                    if repair_task is not None and (any(e["path"].startswith("/targeted_repair") for e in errors)
+                                                     or source_task is not None and isinstance(exc, SemanticStageParseError)):
+                        if source_task is not None:
+                            from mmkgc.adapters.source_text_triples import source_repair_feedback_prompt
+                            request_prompt = source_repair_feedback_prompt(repair_task, errors)
+                            call['contract_repair_prompt'] = request_prompt
+                        continue
+                    repair_task = None
+                    if source_task is not None and isinstance(exc, KnowledgeResponseValidationError):
+                        from mmkgc.adapters.source_text_triples import targeted_source_repair, source_repair_feedback_prompt
+                        repair_task = targeted_source_repair(source_task, response, errors, max_fields=3)
+                        if repair_task is not None:
+                            repair_base = deepcopy(response)
+                            request_prompt = repair_task.prompt if attempt == 0 else source_repair_feedback_prompt(repair_task, errors)
+                            call.setdefault("targeted_repairs", []).append({
+                                "attempt": attempt + 1, "fields": list(repair_task.fields),
+                                "fact_ids": [], "prompt": request_prompt})
+                    elif self.targeted_knowledge_repairs and isinstance(exc, KnowledgeResponseValidationError):
+                        repair_task = self._targeted_knowledge_repair(
+                            _prompt_deterministic_output("stage1_knowledge", inputs), response, errors)
+                        if repair_task is not None:
+                            repair_base = deepcopy(response)
+                            request_prompt = repair_task.prompt
+                            call.setdefault("targeted_repairs", []).append({
+                                "attempt": attempt + 1, "fields": list(repair_task.fields),
+                                "fact_ids": list(repair_task.facts), "prompt": request_prompt})
+                    if repair_task is None:
+                        request_prompt = source_task.prompt(errors) if source_task is not None else build_knowledge_contract_repair_prompt(inputs=inputs, errors=errors)
                     call["contract_repair_prompt"] = request_prompt
                     continue
                 call["validation_attempts"].append({"attempt": attempt, "response_text": response_text, "errors": []})
+                call.pop('contract_repair_stopped_reason', None)
                 call.update(status="applied", validation_errors=[])
                 if attempt:
                     call["contract_repair_response_text"] = response_text
+                    if repair_task is not None:
+                        call["response_text"] = json.dumps(response, ensure_ascii=False)
+                        call["targeted_repairs"][-1]["response_text"] = response_text
+                if source_task is not None:
+                    call["source_bound_response"] = deepcopy(response)
+                    call["response_text"] = json.dumps(canonical, ensure_ascii=False)
+                    from mmkgc.adapters.source_text_triples import source_extraction_report
+                    report = source_extraction_report(source_task, response, inputs, call.get('source_patch_results', []))
+                    call['source_extraction'] = deepcopy(report)
+                    refined['source_extraction'] = deepcopy(report)
                 refined["semantic_refinement"] = _refinement_status(
                     self.planner_name, "stage1_knowledge", "applied", None,
-                    prompt_version=self.prompt_version,
+                    prompt_version=call["prompt_version"],
                 )
                 return refined
             raise RuntimeError("Stage 1 repair loop exhausted without a result")
         except Exception as exc:
             call.update(status="failed", error_type=type(exc).__name__, error_message=str(exc))
+            if source_task is not None and isinstance(exc, SourceExtractionRetryNeeded):
+                from mmkgc.adapters.source_text_triples import partition_source_rows
+                partition = partition_source_rows(source_task, response)
+                if partition is not None:
+                    exc.rejected_source_rows = deepcopy(partition[1])
+                    if getattr(exc, 'valid_source_response', None) is None and partition[0]['extracted_triples']:
+                        exc.valid_source_response = source_task.decode(partition[0])
+            if isinstance(exc, TimeoutError) and time.perf_counter() >= deadline:
+                call["contract_repair_stopped_reason"] = "stage_time_budget_exhausted"
             setattr(exc, "model_call", call)
             raise
         finally:
+            if source_validator is not None:
+                call["source_fact_validation"] = source_validator.report()
+            call["latency_ms"] = int((time.perf_counter() - started) * 1000)
+            KNOWLEDGE_REQUEST_CONTEXT.reset(token)
             self.calls.append(call)
 
 
@@ -392,6 +878,18 @@ def parse_strict_json_object(response_text: str) -> dict[str, Any]:
     return parsed
 
 
+class LegacyKnowledgeStagePlanner(StrictJsonStagePlanner):
+    """Explicit v1 contract adapter; new jobs use StrictJsonStagePlanner."""
+
+    knowledge_schema = "qwen_grounded_knowledge_v1"
+
+    def build_knowledge(self, record, missing_mode, coarse):
+        from mmkgc.stages.modeling import build_legacy_knowledge_input, apply_knowledge_response
+        inputs = build_legacy_knowledge_input(record, missing_mode, coarse)
+        return self._refine("stage1_knowledge", record, missing_mode, inputs,
+                            lambda response: apply_knowledge_response(inputs, response))
+
+
 def build_stage_prompt(
     *,
     stage: str,
@@ -401,6 +899,9 @@ def build_stage_prompt(
     prior: dict[str, Any],
     prompt_profile: str = PROMPT_VERSION,
 ) -> str:
+    from mmkgc.stages.triples import TRIPLE_SCHEMAS, build_triple_prompt
+    if stage == "stage1_knowledge" and deterministic.get("schema") in TRIPLE_SCHEMAS:
+        return build_triple_prompt(deterministic)
     if prompt_profile == QWEN_PROMPT_VERSION:
         from mmkgc.qwen7b_prompts import build_stage_prompt as build_qwen_stage_prompt
 
@@ -411,7 +912,7 @@ def build_stage_prompt(
     payload = {
         "prompt_version": PROMPT_VERSION,
         "stage": stage,
-        "record": _prompt_record_payload(stage, record),
+        "record": _prompt_record_payload(stage, record, deterministic),
         "missing_mode": missing_mode,
         "deterministic_output": _prompt_deterministic_output(stage, deterministic),
         "prior_stage_outputs": _prompt_prior_outputs(stage, prior),
@@ -543,6 +1044,9 @@ def build_stage_repair_prompt(
 def build_knowledge_contract_repair_prompt(
     *, inputs: dict[str, Any], errors: list[dict[str, Any]],
 ) -> str:
+    from mmkgc.stages.triples import TRIPLE_SCHEMAS, build_triple_prompt
+    if inputs.get("schema") in TRIPLE_SCHEMAS:
+        return build_triple_prompt(inputs, errors)
     expected = [fact["fact_id"] for fact in inputs["fact_candidates"]]
     required = [{key: fact[key] for key in ("fact_id", "subject", "relation", "object", "direction")}
                 for fact in inputs["fact_candidates"]]
@@ -631,12 +1135,19 @@ def _stage_contract(stage: str) -> dict[str, Any]:
     return {}
 
 
-def _prompt_record_payload(stage: str, record: EntityRecord) -> dict[str, Any]:
+def _prompt_record_payload(stage: str, record: EntityRecord, coarse: dict[str, Any] | None = None) -> dict[str, Any]:
     if stage == "stage1_knowledge":
         return {"entity_key": record.entity_key, "label": record.label}
     if stage == "stage2_selection":
         return _compact_stage2_record_payload(record)
-    return _public_record_payload(record)
+    neighbors = coarse["prompt_neighbors"] if coarse and coarse.get("evidence_sampling") else None
+    result = _public_record_payload(record, neighbors=neighbors)
+    if coarse and coarse.get("evidence_sampling"):
+        if coarse["evidence_sampling"]["target_modality"] == "text":
+            result["existing_modalities"]["text"] = None
+        else:
+            result["existing_modalities"].update(image_summary=None, has_image=False)
+    return result
 
 
 def _compact_stage2_record_payload(record: EntityRecord) -> dict[str, Any]:
@@ -659,7 +1170,7 @@ def _compact_stage2_record_payload(record: EntityRecord) -> dict[str, Any]:
     }
 
 
-def _public_record_payload(record: EntityRecord) -> dict[str, Any]:
+def _public_record_payload(record: EntityRecord, *, neighbors: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     existing = {
         "text": _truncate_prompt_input(
             record.existing_modalities.get("text"),
@@ -688,7 +1199,7 @@ def _public_record_payload(record: EntityRecord) -> dict[str, Any]:
                     )
                 ),
             }
-            for neighbor in record.neighbors
+            for neighbor in (record.neighbors if neighbors is None else neighbors)
         ],
     }
 
@@ -746,6 +1257,8 @@ def _prompt_prior_outputs(stage: str, prior: dict[str, Any]) -> Any:
 
 
 def _compact_coarse(coarse: dict[str, Any]) -> dict[str, Any]:
+    if coarse.get("evidence_sampling"):
+        return compact_stage0_evidence(coarse, include_selection_limit=True)
     relation_candidates = coarse.get("high_recall_relation_candidates")
     if not isinstance(relation_candidates, list):
         relation_candidates = coarse.get("cleaned_relation_groups")
@@ -1211,7 +1724,8 @@ def _apply_stage0_response(
     discarded.extend(
         {
             **dict(item),
-            "discard_reason": "not_selected_by_semantic_stage0",
+            "discard_reason": ("not_selected_by_semantic_stage0" if _relation_key(item) in allowed
+                               else "outside_stage0_prompt_budget"),
         }
         for item in selected
         if _relation_key(item) not in selected_keys
@@ -1224,6 +1738,8 @@ def _apply_stage0_response(
         for item in reordered
         for triple in list(item.get("evidence_triples", []))
     ]
+    if isinstance(coarse.get("stage0_v3"), dict):
+        refined["stage0_v3"] = sync_stage0_decisions(refined)
     return refined
 
 

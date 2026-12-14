@@ -29,9 +29,9 @@
 ## 运行命令
 
 ```bash
-cd /mnt/data/LRJ/Knowledge-Bridger-main/MMKGC
+cd /mnt/data/LRJ/MMKGC
 
-PYTHONDONTWRITEBYTECODE=1 /home/lirunjin/miniconda3/envs/kb/bin/python -m mmkgc.run \
+PYTHONDONTWRITEBYTECODE=1 /mnt/data/LRJ/envs/kb/bin/python -m mmkgc.run \
   --dataset-dir datasets/MKG-W \
   --missing-mode both \
   --limit 5 \
@@ -101,9 +101,9 @@ outputs/sdxl_image_smoke_20260708/entities/Q3857815/
 验收命令：
 
 ```bash
-cd /mnt/data/LRJ/Knowledge-Bridger-main/MMKGC
+cd /mnt/data/LRJ/MMKGC
 
-PYTHONDONTWRITEBYTECODE=1 /home/lirunjin/miniconda3/envs/kb/bin/python scripts/validate_sdxl_image_run.py \
+PYTHONDONTWRITEBYTECODE=1 /mnt/data/LRJ/envs/kb/bin/python scripts/validate_sdxl_image_run.py \
   --run-dir outputs/sdxl_image_smoke_20260708 \
   --expected-entities 5 \
   --expected-images-per-entity 5 \
@@ -128,9 +128,9 @@ PYTHONDONTWRITEBYTECODE=1 /home/lirunjin/miniconda3/envs/kb/bin/python scripts/v
 evaluation 命令：
 
 ```bash
-cd /mnt/data/LRJ/Knowledge-Bridger-main/MMKGC
+cd /mnt/data/LRJ/MMKGC
 
-PYTHONDONTWRITEBYTECODE=1 /home/lirunjin/miniconda3/envs/kb/bin/python -m mmkgc.evaluate \
+PYTHONDONTWRITEBYTECODE=1 /mnt/data/LRJ/envs/kb/bin/python -m mmkgc.evaluate \
   --run-dir outputs/sdxl_image_smoke_20260708 \
   --output-dir outputs/sdxl_image_smoke_20260708/evaluation \
   --overwrite

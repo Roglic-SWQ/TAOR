@@ -6,9 +6,8 @@ import math
 from typing import Any
 
 TEXT_CANDIDATE_WEIGHTS = {
-    "sentence_bert": 0.20,
-    "structured_kg_alignment": 0.45,
-    "judge": 0.35,
+    "sentence_bert": 0.30,
+    "judge": 0.70,
 }
 IMAGE_CANDIDATE_WEIGHTS = {
     "clip": 0.20,
@@ -33,14 +32,11 @@ def normalize_visual_quality(raw_0_100: float) -> float:
 def fuse_text_candidate_score(
     *,
     sentence_bert: float,
-    structured_kg_alignment: float,
     judge: float,
 ) -> float:
-    """Fuse semantic, structured-KG, and holistic text signals."""
+    """Fuse text semantics and judge quality using an uncalibrated 30/70 baseline."""
     fused = (
         TEXT_CANDIDATE_WEIGHTS["sentence_bert"] * _unit(sentence_bert, "sentence_bert")
-        + TEXT_CANDIDATE_WEIGHTS["structured_kg_alignment"]
-        * _unit(structured_kg_alignment, "structured_kg_alignment")
         + TEXT_CANDIDATE_WEIGHTS["judge"] * _unit(judge, "judge")
     )
     return _clamp01(fused)

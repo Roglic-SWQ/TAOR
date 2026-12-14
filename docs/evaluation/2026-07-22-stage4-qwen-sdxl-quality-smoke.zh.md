@@ -12,7 +12,7 @@ outputs/stage4_qwen_sdxl_quality_5_20260722_gpu
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 CUDA_VISIBLE_DEVICES=1 \
-/home/lirunjin/miniconda3/envs/kb/bin/python -m mmkgc.run \
+/mnt/data/LRJ/envs/kb/bin/python -m mmkgc.run \
   --dataset-dir datasets/MKG-W \
   --missing-mode both \
   --limit 5 \
@@ -80,7 +80,7 @@ outputs/stage4_qwen_sdxl_quality_5_20260722_gpu/evaluation
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 CUDA_VISIBLE_DEVICES=1 \
-/home/lirunjin/miniconda3/envs/kb/bin/python -m mmkgc.evaluate \
+/mnt/data/LRJ/envs/kb/bin/python -m mmkgc.evaluate \
   --run-dir outputs/stage4_qwen_sdxl_quality_5_20260722_gpu \
   --overwrite \
   --image-quality-evaluator clip-local \
@@ -154,7 +154,7 @@ BERTScore 命令使用本地模型目录，避免 HuggingFace 下载：
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 CUDA_VISIBLE_DEVICES=1 \
-/home/lirunjin/miniconda3/envs/kb/bin/python -m mmkgc.evaluate \
+/mnt/data/LRJ/envs/kb/bin/python -m mmkgc.evaluate \
   --run-dir outputs/stage4_qwen_sdxl_quality_5_20260722_gpu \
   --output-dir outputs/stage4_qwen_sdxl_quality_5_20260722_gpu/evaluation_bertscore_stage4_quality_20260722 \
   --overwrite \

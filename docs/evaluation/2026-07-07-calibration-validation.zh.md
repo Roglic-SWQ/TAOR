@@ -48,7 +48,7 @@ Q2665674, Q20814652, Q17479333, Q3857815, Q3712040
 ### Pytest
 
 ```bash
-/home/lirunjin/miniconda3/envs/kb/bin/python -m pytest tests -v
+/mnt/data/LRJ/envs/kb/bin/python -m pytest tests -v
 ```
 
 结果摘要：
@@ -62,7 +62,7 @@ exit code 0
 ### Compileall
 
 ```bash
-/home/lirunjin/miniconda3/envs/kb/bin/python -m compileall mmkgc tests
+/mnt/data/LRJ/envs/kb/bin/python -m compileall mmkgc tests
 ```
 
 结果摘要：
@@ -85,7 +85,7 @@ exit code 0
 ### Evaluate
 
 ```bash
-/home/lirunjin/miniconda3/envs/kb/bin/python -m mmkgc.evaluate --run-dir outputs/acceptance_pytest_20260706_0002 --overwrite
+/mnt/data/LRJ/envs/kb/bin/python -m mmkgc.evaluate --run-dir outputs/acceptance_pytest_20260706_0002 --overwrite
 ```
 
 输出：
@@ -97,7 +97,7 @@ exit code 0
 ### Calibration Acceptance Check
 
 ```bash
-/home/lirunjin/miniconda3/envs/kb/bin/python -c '
+/mnt/data/LRJ/envs/kb/bin/python -c '
 import csv, json, pathlib
 root = pathlib.Path("outputs/acceptance_pytest_20260706_0002/evaluation")
 rows = list(csv.DictReader(open(root / "entity_scores.csv", encoding="utf-8")))

@@ -10,9 +10,9 @@ import torch
 from PIL import Image
 
 
-ROOT = Path(__file__).resolve().parents[2]
-COMPARISON_DIR = ROOT / "MMKGC/outputs/mkgw_image_comparison_50"
-MODEL_PATH = ROOT / "MMKGC/CLIP/ViT-B-32.pt"
+ROOT = Path(__file__).resolve().parents[1]
+COMPARISON_DIR = ROOT / "outputs/mkgw_image_comparison_50"
+MODEL_PATH = ROOT / "CLIP/ViT-B-32.pt"
 OUTPUT = COMPARISON_DIR / "original_vs_best_clip_similarity.csv"
 
 

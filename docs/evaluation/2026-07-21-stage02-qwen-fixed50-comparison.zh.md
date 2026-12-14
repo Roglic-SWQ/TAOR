@@ -11,8 +11,8 @@
 Deterministic baseline：
 
 ```bash
-cd /mnt/data/LRJ/Knowledge-Bridger-main/MMKGC
-/home/lirunjin/miniconda3/envs/kb/bin/python -m mmkgc.run \
+cd /mnt/data/LRJ/MMKGC
+/mnt/data/LRJ/envs/kb/bin/python -m mmkgc.run \
   --dataset-dir datasets/MKG-W \
   --missing-mode both \
   --entity-manifest docs/evaluation/2026-07-17-stage5-model-fusion-fixed-50-manifest.json \
@@ -25,8 +25,8 @@ cd /mnt/data/LRJ/Knowledge-Bridger-main/MMKGC
 Qwen semantic sanitized：
 
 ```bash
-cd /mnt/data/LRJ/Knowledge-Bridger-main/MMKGC
-/home/lirunjin/miniconda3/envs/kb/bin/python -m mmkgc.run \
+cd /mnt/data/LRJ/MMKGC
+/mnt/data/LRJ/envs/kb/bin/python -m mmkgc.run \
   --dataset-dir datasets/MKG-W \
   --missing-mode both \
   --entity-manifest docs/evaluation/2026-07-17-stage5-model-fusion-fixed-50-manifest.json \
@@ -42,8 +42,8 @@ cd /mnt/data/LRJ/Knowledge-Bridger-main/MMKGC
 对照脚本：
 
 ```bash
-cd /mnt/data/LRJ/Knowledge-Bridger-main/MMKGC
-/home/lirunjin/miniconda3/envs/kb/bin/python scripts/compare_stage02_semantic.py \
+cd /mnt/data/LRJ/MMKGC
+/mnt/data/LRJ/envs/kb/bin/python scripts/compare_stage02_semantic.py \
   --baseline-run-dir outputs/stage02_rule_fixed50_20260721 \
   --semantic-run-dir outputs/stage02_qwen_fixed50_stage0_sanitized_20260722 \
   --sample-manifest docs/evaluation/2026-07-17-stage5-model-fusion-fixed-50-manifest.json \

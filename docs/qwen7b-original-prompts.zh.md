@@ -35,7 +35,7 @@ grounded_facts 取前 8 项，以及程序在 SDXL 正向提示词后附加的 b
 Stage 4 反馈触发重生成时，继续使用原来的反馈事实前缀和提示词形式。
 
 这次恢复保留当前的 Stage 1 Qwen3-Reranker-4B、Stage 2 槽位方案及严格校验、
-Stage 3 并发和线程日志隔离、Stage 4 评分配置。千问 Stage 3 默认并发 1，仍可配置。
+Stage 3 并发和线程日志隔离、Stage 4 评分配置。千问 Stage 3 默认并发 3，仍可配置。
 显式使用 `gpt4omini-mainline.yaml` 时继续使用 GPT v2 提示词。
 
 `tests/fixtures/qwen7b_original_prompts.json` 的参考摘要由修改前备份的真实 Python

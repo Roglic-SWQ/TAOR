@@ -38,3 +38,8 @@ Sentence-BERT/
 .worktrees/
 .venv-qwen7b/
 tmp_*.jsonl
+
+# Local migration records, private notes, and baseline archives.
+archive/
+migration/
+docs/research/*.pdf

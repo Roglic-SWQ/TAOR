@@ -8,9 +8,9 @@ import json
 from pathlib import Path
 
 
-ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_COMPARISON_DIR = ROOT / "MMKGC/outputs/mkgw_image_comparison_50"
-DEFAULT_DESCRIPTIONS = ROOT / "MMKGC/outputs/mkgw_image_test_50_20261014_fixed2/entity_descriptions.csv"
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_COMPARISON_DIR = ROOT / "outputs/mkgw_image_comparison_50"
+DEFAULT_DESCRIPTIONS = ROOT / "outputs/mkgw_image_test_50_20261014_fixed2/entity_descriptions.csv"
 
 
 def load_descriptions(path):

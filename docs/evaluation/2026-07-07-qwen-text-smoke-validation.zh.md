@@ -1,7 +1,7 @@
 # Qwen 文本生成 5 实体 Smoke 验收报告
 
 日期：2026-07-07
-工作目录：`/mnt/data/LRJ/Knowledge-Bridger-main/MMKGC`
+工作目录：`/mnt/data/LRJ/MMKGC`
 验收结论：`DONE_WITH_CONCERNS`
 
 ## 范围
@@ -39,7 +39,7 @@
 健康检查命令：
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 /home/lirunjin/miniconda3/envs/kb/bin/python scripts/check_qwen_local_server.py
+PYTHONDONTWRITEBYTECODE=1 /mnt/data/LRJ/envs/kb/bin/python scripts/check_qwen_local_server.py
 ```
 
 结果为失败，返回 JSON：
@@ -86,7 +86,7 @@ PYTHONDONTWRITEBYTECODE=1 /home/lirunjin/miniconda3/envs/kb/bin/python scripts/c
 Evaluation 命令：
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 /home/lirunjin/miniconda3/envs/kb/bin/python -m mmkgc.evaluate --run-dir outputs/qwen_text_smoke_20260707 --overwrite
+PYTHONDONTWRITEBYTECODE=1 /mnt/data/LRJ/envs/kb/bin/python -m mmkgc.evaluate --run-dir outputs/qwen_text_smoke_20260707 --overwrite
 ```
 
 命令返回：

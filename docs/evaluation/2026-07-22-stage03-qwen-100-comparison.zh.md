@@ -9,8 +9,8 @@
 Rule baseline：
 
 ```bash
-cd /mnt/data/LRJ/Knowledge-Bridger-main/MMKGC
-/home/lirunjin/miniconda3/envs/kb/bin/python -m mmkgc.run \
+cd /mnt/data/LRJ/MMKGC
+/mnt/data/LRJ/envs/kb/bin/python -m mmkgc.run \
   --dataset-dir datasets/MKG-W \
   --missing-mode both \
   --limit 100 \
@@ -25,8 +25,8 @@ cd /mnt/data/LRJ/Knowledge-Bridger-main/MMKGC
 Qwen semantic：
 
 ```bash
-cd /mnt/data/LRJ/Knowledge-Bridger-main/MMKGC
-/home/lirunjin/miniconda3/envs/kb/bin/python -m mmkgc.run \
+cd /mnt/data/LRJ/MMKGC
+/mnt/data/LRJ/envs/kb/bin/python -m mmkgc.run \
   --dataset-dir datasets/MKG-W \
   --missing-mode both \
   --limit 100 \
@@ -43,8 +43,8 @@ cd /mnt/data/LRJ/Knowledge-Bridger-main/MMKGC
 对照：
 
 ```bash
-cd /mnt/data/LRJ/Knowledge-Bridger-main/MMKGC
-/home/lirunjin/miniconda3/envs/kb/bin/python scripts/compare_stage02_semantic.py \
+cd /mnt/data/LRJ/MMKGC
+/mnt/data/LRJ/envs/kb/bin/python scripts/compare_stage02_semantic.py \
   --baseline-run-dir outputs/stage03_rule_100_20260722 \
   --semantic-run-dir outputs/stage03_qwen_100_20260722 \
   --output docs/evaluation/2026-07-22-stage03-qwen-100-comparison.json \

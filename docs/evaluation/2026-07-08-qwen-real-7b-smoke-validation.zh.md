@@ -1,7 +1,7 @@
 # Qwen2-VL-7B 真实文本生成 5 实体 Smoke 补充验收报告
 
 日期：2026-07-08
-工作目录：`/mnt/data/LRJ/Knowledge-Bridger-main/MMKGC`
+工作目录：`/mnt/data/LRJ/MMKGC`
 验收结论：真实模型 text generation 链路 5 实体 smoke 验收通过，结论带小样本限制。
 
 ## 报告目标

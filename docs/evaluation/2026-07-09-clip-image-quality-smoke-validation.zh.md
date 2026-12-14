@@ -13,7 +13,7 @@
 工作目录：
 
 ```text
-/mnt/data/LRJ/Knowledge-Bridger-main/MMKGC
+/mnt/data/LRJ/MMKGC
 ```
 
 先按计划尝试 CUDA 命令，但当前 Codex 进程不可见 CUDA，失败信息为：
@@ -25,9 +25,9 @@ RuntimeError: No CUDA GPUs are available
 随后改用 CPU 成功完成 smoke：
 
 ```bash
-cd /mnt/data/LRJ/Knowledge-Bridger-main/MMKGC
+cd /mnt/data/LRJ/MMKGC
 
-/home/lirunjin/miniconda3/envs/kb/bin/python -m mmkgc.evaluate \
+/mnt/data/LRJ/envs/kb/bin/python -m mmkgc.evaluate \
   --run-dir outputs/sdxl_image_smoke_20260708 \
   --image-quality-evaluator clip-local \
   --clip-model-name ViT-B/32 \
@@ -59,7 +59,7 @@ CPU 与 CUDA 使用同一套评价逻辑，只改变运行设备和速度。
     "clip_overall_image_quality_score": 26.734108
   },
   "clip_model_name": "ViT-B/32",
-  "clip_weight_path": "/mnt/data/LRJ/Knowledge-Bridger-main/MMKGC/CLIP/ViT-B-32.pt"
+  "clip_weight_path": "/mnt/data/LRJ/MMKGC/CLIP/ViT-B-32.pt"
 }
 ```
 
@@ -78,7 +78,7 @@ CSV 行数复核：
 - `clip_evaluated_entities = 5`
 - `clip_evaluated_images = 25`
 - `clip_overall_image_quality_score = 26.734108`
-- CLIP 权重路径为 `/mnt/data/LRJ/Knowledge-Bridger-main/MMKGC/CLIP/ViT-B-32.pt`
+- CLIP 权重路径为 `/mnt/data/LRJ/MMKGC/CLIP/ViT-B-32.pt`
 
 输出文件：
 

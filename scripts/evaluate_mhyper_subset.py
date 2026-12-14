@@ -11,7 +11,7 @@ import torch
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Evaluate M-Hyper on a subset of test triples.")
-    parser.add_argument("--mhyper-src-dir", default="M-Hyper/src")
+    parser.add_argument("--mhyper-src-dir", default="baselines/M-Hyper/src")
     parser.add_argument("--dataset", required=True)
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--manifest", required=True)

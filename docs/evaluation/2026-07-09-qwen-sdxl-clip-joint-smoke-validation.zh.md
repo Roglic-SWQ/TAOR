@@ -2,7 +2,7 @@
 
 日期：2026-07-09
 
-工作目录：`/mnt/data/LRJ/Knowledge-Bridger-main/MMKGC`
+工作目录：`/mnt/data/LRJ/MMKGC`
 
 Run 目录：`outputs/qwen_sdxl_clip_joint_smoke_20260709`
 
@@ -33,7 +33,7 @@ Qwen 服务由用户手动部署为本地 vLLM OpenAI-compatible 服务。contro
 ## Joint Run 命令
 
 ```bash
-/home/lirunjin/miniconda3/envs/kb/bin/python -m mmkgc.run \
+/mnt/data/LRJ/envs/kb/bin/python -m mmkgc.run \
   --dataset-dir datasets/MKG-W \
   --missing-mode both \
   --limit 5 \
@@ -108,7 +108,7 @@ height = 1024
 评价命令：
 
 ```bash
-/home/lirunjin/miniconda3/envs/kb/bin/python -m mmkgc.evaluate \
+/mnt/data/LRJ/envs/kb/bin/python -m mmkgc.evaluate \
   --run-dir outputs/qwen_sdxl_clip_joint_smoke_20260709 \
   --image-quality-evaluator clip-local \
   --clip-model-name ViT-B/32 \

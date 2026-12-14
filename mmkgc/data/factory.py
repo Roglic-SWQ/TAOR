@@ -6,9 +6,10 @@ from pathlib import Path
 
 from mmkgc.data.contracts import DatasetStore
 from mmkgc.data.mkgw import MKGWDataStore
+from mmkgc.data.fb15k237 import FB15k237DataStore
 
 
-DATASET_STORE_TYPES = ("mkgw",)
+DATASET_STORE_TYPES = ("mkgw", "fb15k237")
 
 
 def build_dataset_store(
@@ -20,6 +21,8 @@ def build_dataset_store(
     """Build a dataset store for the requested dataset format."""
     if dataset_type == "mkgw":
         return MKGWDataStore(dataset_dir, graph_split=graph_split)
+    if dataset_type == "fb15k237":
+        return FB15k237DataStore(dataset_dir, graph_split=graph_split)
 
     choices = ", ".join(DATASET_STORE_TYPES)
     raise ValueError(f"dataset_type must be one of: {choices}")

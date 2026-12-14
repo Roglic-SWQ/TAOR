@@ -10,6 +10,7 @@ import json
 from typing import Any
 
 from mmkgc.data import EntityRecord
+from mmkgc.stages.evidence_sampling import compact_stage0_evidence
 from mmkgc.stages.semantic import (
     _compact_knowledge, _compact_reasoning, _compact_selection, _head_list,
     _prompt_record_payload, _scrub_ground_truth_keys, _stage_contract, _truncate_text,
@@ -36,7 +37,7 @@ def build_stage_prompt(
 ) -> str:
     payload = {
         "stage": stage,
-        "record": _prompt_record_payload(stage, record),
+        "record": _prompt_record_payload(stage, record, deterministic),
         "missing_mode": missing_mode,
         "deterministic_output": _prompt_deterministic_output(stage, deterministic),
         "prior_stage_outputs": _prompt_prior_outputs(stage, prior),
@@ -53,7 +54,11 @@ def build_stage_prompt(
             "Do not introduce relations absent from deterministic_output or prior_stage_outputs.",
             "Prefer conservative supported facts over creative inferences.",
             "Use only keys shown in Response JSON shape.",
-            _stage_response_size_instruction(stage),
+            ("Select all useful shown relation/direction candidates; there is no fixed three-item limit. "
+             "Evidence and record neighbors are representative samples of a complete stored catalogue, "
+             "not an exhaustive neighborhood. Keep selection reasons concise."
+             if stage == "stage0_coarse" and deterministic.get("evidence_sampling")
+             else _stage_response_size_instruction(stage)),
             "Do not include evidence_triples, neighbor_entities, source, subject, predicate, object, modality_usage, risk, or policy fields unless they are explicitly shown in Response JSON shape.",
             "Response JSON shape:",
             json.dumps(response_shape, ensure_ascii=False, sort_keys=True),
@@ -153,6 +158,8 @@ def _prompt_prior_outputs(stage: str, prior: dict[str, Any]) -> Any:
 
 
 def _compact_coarse(coarse: dict[str, Any]) -> dict[str, Any]:
+    if coarse.get("evidence_sampling"):
+        return compact_stage0_evidence(coarse, include_selection_limit=False)
     relation_candidates = coarse.get("high_recall_relation_candidates")
     if not isinstance(relation_candidates, list):
         relation_candidates = coarse.get("cleaned_relation_groups")
@@ -229,6 +236,12 @@ def build_image_prompt(
         "text_context_cues": context.get("text_context_cues", []),
         "relation_plan": context.get("relation_plan", {}),
     }
+    if context.get("regeneration_feedback"):
+        payload["regeneration_feedback"] = context["regeneration_feedback"]
+        for key in ("source_facts", "source_evidence", "must_include", "should_include",
+                    "context_only", "identity_context", "supported_visual_details"):
+            if key in context:
+                payload[key] = context[key]
     return (
         "Rewrite an SDXL image prompt for MMKGC Stage 3.\n"
         "Use only low-risk visual scene details supported by the entity text, "
@@ -241,5 +254,9 @@ def build_image_prompt(
         "omitted_risky_details.\n"
         "The positive_prompt should be one concise comma-separated SDXL prompt, "
         "roughly 25-55 words, visually concrete, and not a paragraph.\n"
-        f"Input JSON:\n{json.dumps(payload, ensure_ascii=False)}"
+        + ("Apply the candidate-specific regeneration_feedback operations to the previous_prompt. "
+           "Preserve supported content and use only source-supported replacements. Unverifiable facts "
+           "remain context; do not invent visual symbols for them. Output the revised final prompt, "
+           "not the editing instructions.\n" if context.get("regeneration_feedback") else "")
+        + f"Input JSON:\n{json.dumps(payload, ensure_ascii=False)}"
     )
