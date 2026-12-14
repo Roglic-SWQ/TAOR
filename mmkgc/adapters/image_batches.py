@@ -64,6 +64,7 @@ def merge_image_batches(inputs: dict[str, Any], batches: list[dict[str, Any]]) -
                              for source in report["sources"]}.values()),
             "reviews": [deepcopy(record) for report in support for record in report["reviews"]],
             "review_requests": sum(report["review_requests"] for report in support),
+            'review_cache_hits': sum(report.get('review_cache_hits', 0) for report in support),
         }
     reports = [deepcopy(batch['source_extraction']) for batch in batches if 'source_extraction' in batch]
     if reports:

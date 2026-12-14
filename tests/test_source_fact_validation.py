@@ -314,11 +314,17 @@ def test_repeated_quotes_point_to_the_original_span_of_each_reviewed_batch():
             return json.dumps(reviews(data, lambda _: ("supported", [sentence.strip()], "Explicit definition in this chunk.")))
         return json.dumps(extraction([triple()]))
     planner, result = run(record, coarse, complete)
-    batches = [call["text_extraction_batch"] for call in planner.calls if call["stage"] == "stage1_knowledge"]
-    spans = [review["evidence_spans"][0] for review in result["source_fact_validation"]["reviews"]]
-    assert len(batches) == len(spans) > 1
+    reviewed_calls = [call for call in planner.calls if call["stage"] == "stage1_knowledge"
+                      and call['source_fact_validation']['review_requests']]
+    batches = [call['text_extraction_batch'] for call in reviewed_calls]
+    spans = [review['evidence_spans'][0] for call in reviewed_calls
+             for review in call['source_fact_validation']['reviews']]
+    assert len(batches) == len(spans) == 1
     assert all(batch["source_char_start"] <= span["char_start"] < span["char_end"] <= batch["source_char_end"]
                for batch, span in zip(batches, spans))
+    assert result['source_fact_validation']['review_cache_hits'] > 0
+    assert all(review['evidence_spans'][0] == spans[0]
+               for review in result['source_fact_validation']['reviews'])
     require_source_fact_validation(result)
 
 

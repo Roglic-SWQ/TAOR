@@ -656,6 +656,9 @@ def record_entity_failure(job, writer, entry, exc):
     call = getattr(exc, "model_call", {})
     if not isinstance(call, dict):
         call = {}
+    calls = getattr(exc, 'model_calls', [])
+    if not isinstance(calls, list):
+        calls = []
     preserve_partial = bool(row.get("partial_source_artifact_dir") and row.get("generated_images"))
     error_type = type(exc).__name__
     failure_category = call.get("failure_category")
@@ -670,11 +673,15 @@ def record_entity_failure(job, writer, entry, exc):
                        "export_failed" if entry["phase"] == "export" else "failed"),
                error_type=error_type, failure_category=failure_category, error_message=_safe_output(str(exc)),
                failed_stage=call.get("stage") or row.get("failed_stage") or entry["phase"])
-    if call or getattr(exc, "diagnostic_events", None):
+    if call or calls or getattr(exc, "diagnostic_events", None):
         save(job.root / "failure_details" / f"{row.get('checkpoint_key', key)}_attempt{row['attempt']}.json",
-             _safe_output({"model_call": call, "diagnostic_events": getattr(exc, "diagnostic_events", [])}))
+             _safe_output({"model_call": call, 'model_calls': calls,
+                           "diagnostic_events": getattr(exc, "diagnostic_events", [])}))
     entity_dir = writer.entities_dir / _entity_dir_name(key)
     entity_dir.mkdir(parents=True, exist_ok=True)
+    if calls:
+        atomic_text(entity_dir / 'model_calls.jsonl', ''.join(
+            json.dumps(_safe_output(item), ensure_ascii=False) + '\n' for item in calls))
     save(entity_dir / "failure.json", {name: row.get(name) for name in
          ("entity_key", "label", "candidate_budget", "status", "failure_category", "failed_stage", "error_type", "error_message", "attempt")})
     publish_entity_directory(job, row, entity_dir)

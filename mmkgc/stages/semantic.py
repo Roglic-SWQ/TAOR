@@ -159,6 +159,8 @@ class StrictJsonStagePlanner:
                 deadline = min(parent.get("deadline", float("inf")),
                                time.perf_counter() + self.knowledge_stage_timeout_seconds)
                 token = KNOWLEDGE_REQUEST_CONTEXT.set({**parent, "deadline": deadline})
+                from mmkgc.adapters.source_fact_validation import SOURCE_FACT_REVIEW_CACHE
+                review_token = SOURCE_FACT_REVIEW_CACHE.set({})
                 try:
                     if self.source_bound_identity:
                         inputs["identity_grounding"] = self._ground_text_identity(inputs)
@@ -176,6 +178,7 @@ class StrictJsonStagePlanner:
                         require_identity_grounding(result, record)
                     return result
                 finally:
+                    SOURCE_FACT_REVIEW_CACHE.reset(review_token)
                     KNOWLEDGE_REQUEST_CONTEXT.reset(token)
         return self._refine(
             "stage1_knowledge",

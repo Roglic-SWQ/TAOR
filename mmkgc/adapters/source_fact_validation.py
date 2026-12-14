@@ -6,6 +6,8 @@ The latter remains a model judgment and must be measured on labeled examples.
 from __future__ import annotations
 
 from copy import deepcopy
+from contextvars import ContextVar
+from dataclasses import replace
 import hashlib
 import json
 
@@ -17,6 +19,7 @@ CHECKS = ("subject", "relation", "object", "qualifiers")
 STATUSES = {"supported", "not_supported", "contradicted"}
 ERROR_CODES = {"source_fact_not_supported", "source_fact_contradicted", "source_fact_unverified"}
 MAX_REVIEW_FACTS = 4
+SOURCE_FACT_REVIEW_CACHE = ContextVar('source_fact_review_cache', default=None)
 
 
 def digest(value):
@@ -164,17 +167,29 @@ class SourceFactValidator:
         self.source = {"evidence_id": task.evidence_id, "sha256": digest(self.original_text)}
         self.records = {}
         self.review_requests = 0
+        self.review_cache_hits = 0
+        self.shared_supported = SOURCE_FACT_REVIEW_CACHE.get()
 
     def key(self, triple):
         return claim_hash(self.target, self.source, triple)
 
     def check(self, canonical, request):
+        if self.shared_supported is not None:
+            for triple in canonical['extracted_triples']:
+                key = self.key(triple)
+                if key not in self.records and key in self.shared_supported:
+                    self.records[key] = deepcopy(self.shared_supported[key])
+                    self.review_cache_hits += 1
         pending = {self.key(triple): triple for triple in canonical["extracted_triples"]
                    if self.key(triple) not in self.records}
         values = list(pending.values())
+        # Extraction is scoped to one batch, while entailment can be supported
+        # by another sentence in the same original source. Review the complete
+        # source, never the identity-audit notes or neighboring graph evidence.
+        review_task = replace(self.task, text=self.original_text, source_span=None)
         for offset in range(0, len(values), MAX_REVIEW_FACTS):
             claims = {f"claim:{index + 1:04d}": value for index, value in enumerate(values[offset:offset + MAX_REVIEW_FACTS])}
-            prompt = review_prompt(self.task, self.target, claims)
+            prompt = review_prompt(review_task, self.target, claims)
             retained = {}
             def validate(response):
                 if not isinstance(response, dict) or set(response) != {'reviews'} or not isinstance(response['reviews'], list):
@@ -188,14 +203,14 @@ class SourceFactValidator:
                     if key in retained:
                         continue
                     try:
-                        retained[key] = validate_reviews({'reviews': [item]}, {key: claims[key]}, self.task,
+                        retained[key] = validate_reviews({'reviews': [item]}, {key: claims[key]}, review_task,
                             self.target, self.source, self.original_text, self.source_span)[0]
                     except ValueError as exc:
                         errors.append(f'{key}: {exc}')
                 remaining = {key: value for key, value in claims.items() if key not in retained}
                 if remaining:
                     exc = ValueError('; '.join(errors) or 'Missing reviews: ' + ', '.join(remaining))
-                    exc.repair_prompt = review_prompt(self.task, self.target, remaining)
+                    exc.repair_prompt = review_prompt(review_task, self.target, remaining)
                     raise exc
                 return list(retained.values())
             records, count, error = request(prompt, validate)
@@ -206,6 +221,9 @@ class SourceFactValidator:
                     "status": "unverified", "checks": dict.fromkeys(CHECKS, False), "evidence_spans": [],
                     "reason": error} for key, triple in claims.items() if key not in retained]
             self.records.update((item["claim_sha256"], item) for item in records)
+            if self.shared_supported is not None:
+                self.shared_supported.update((item['claim_sha256'], deepcopy(item)) for item in records
+                                             if item['status'] == 'supported')
         errors = []
         for index, triple in enumerate(canonical["extracted_triples"]):
             record = self.records[self.key(triple)]
@@ -218,7 +236,8 @@ class SourceFactValidator:
 
     def report(self):
         return {"schema_version": SCHEMA, "target": deepcopy(self.target), "sources": [deepcopy(self.source)],
-                "reviews": deepcopy(list(self.records.values())), "review_requests": self.review_requests}
+                "reviews": deepcopy(list(self.records.values())), "review_requests": self.review_requests,
+                'review_cache_hits': self.review_cache_hits}
 
 
 def require_source_fact_validation(knowledge):

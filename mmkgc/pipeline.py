@@ -124,7 +124,14 @@ class MMKGCPipeline:
         coarse = coarse_relation_filtering(record, missing_mode, catalogue_only=True) if unified else coarse_relation_filtering(record, missing_mode)
         if not unified:
             coarse = self.semantic_planner.refine_coarse(record, missing_mode, coarse)
-        knowledge = knowledge_modeling(record, missing_mode, coarse, planner=self.knowledge_planner)
+        try:
+            knowledge = knowledge_modeling(record, missing_mode, coarse, planner=self.knowledge_planner)
+        except Exception as exc:
+            calls = _semantic_model_calls(self.semantic_planner, start_index=semantic_call_start)
+            if self.knowledge_planner is not self.semantic_planner:
+                calls.extend(_semantic_model_calls(self.knowledge_planner, start_index=knowledge_call_start))
+            exc.model_calls = calls
+            raise
         from mmkgc.adapters.entity_identity import require_identity_grounding
         require_identity_grounding(knowledge, record)
         if missing_mode == "image":
