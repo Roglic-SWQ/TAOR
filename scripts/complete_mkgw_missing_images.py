@@ -89,7 +89,10 @@ def original_missing_image_scope(dataset, scope="test"):
         original = dataset / "image_alignment" / "missing_images.tsv"
         with original.open(encoding="utf-8-sig", newline="") as stream:
             rows = list(csv.DictReader(stream, delimiter="\t"))
-        key_column = "entity_name" if rows and "entity_name" in rows[0] else "entity_id"
+        # MKG-W stores the QID separately from its integer entity_id. MKG-Y
+        # uses entity_name, while FB15k-237 uses its Freebase ID in entity_id.
+        key_column = next((name for name in ("entity_name", "entity_qid", "entity_id")
+                           if rows and name in rows[0]), "entity_id")
         keys = [row[key_column] for row in rows]
         if not keys or len(keys) != len(set(keys)):
             raise ValueError("Original missing-image scope must be nonempty and unique")

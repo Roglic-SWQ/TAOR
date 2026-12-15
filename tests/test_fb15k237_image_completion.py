@@ -42,12 +42,13 @@ def project(tmp_path, monkeypatch):
     return root, dataset
 
 
-def test_fb15_generation_only_preserves_ids_safe_checkpoints_and_source_files(tmp_path, monkeypatch):
+@pytest.mark.parametrize("resident", [False, True])
+def test_fb15_generation_only_preserves_ids_safe_checkpoints_and_source_files(tmp_path, monkeypatch, resident):
     root, dataset = project(tmp_path, monkeypatch)
     before = {str(p): runner.batch.sha256(p) for p in dataset.rglob("*") if p.is_file()}
     options = Namespace(dataset_dir=str(dataset), expected_entities=1, candidate_budget=3,
         job_dir=root / "outputs/job", qwen_endpoint="http://127.0.0.1:12346/v1",
-        reranker_device="cpu", sdxl_seed=20261213)
+        reranker_device="cpu", sdxl_seed=20261213, keep_image_models_on_gpu=resident)
     job_dir = runner.prepare(options)
     job = runner.check(job_dir)
     assert job.manifest[0]["entity_key"] == "/m/missing"
@@ -55,6 +56,7 @@ def test_fb15_generation_only_preserves_ids_safe_checkpoints_and_source_files(tm
     assert job.config["skip_stage4"] is True
     assert job.config["runtime_kwargs"]["skip_stage4"] is True
     assert job.config["runtime_kwargs"]["stage1_reranker_device"] == "cpu"
+    assert job.config["runtime_kwargs"]["keep_image_models_on_gpu"] is resident
     assert "stage4_config" not in job.config["runtime_kwargs"]
     assert job.config["expected_initial_images"] == 3
     assert not (job_dir / "config_snapshots/openai-gpt4o-mini-judge.yaml").exists()

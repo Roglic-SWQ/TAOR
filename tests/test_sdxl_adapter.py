@@ -157,6 +157,51 @@ def test_sdxl_candidate_generation_exception_fails_mainline(tmp_path):
         )
 
 
+@pytest.mark.parametrize("oom", [True, False])
+def test_resident_sdxl_retries_only_cuda_oom_with_same_prompt_and_seed(tmp_path, oom):
+    import torch
+    class OnceFailing(FakePipeline):
+        def __call__(self, **kwargs):
+            if not self.calls:
+                self.calls.append(kwargs)
+                if oom:
+                    raise torch.cuda.OutOfMemoryError("test memory exhaustion")
+                raise RuntimeError("not a CUDA OOM")
+            return super().__call__(**kwargs)
+    fake = OnceFailing()
+    generator = SDXLImageGenerator(SDXLConfig(model_dir=tmp_path, width=32, height=32, device="cpu"),
+                                    pipeline_factory=lambda _: fake)
+    recovered = []
+    generator.set_cuda_oom_recovery(lambda: recovered.append(True) or True)
+    if not oom:
+        with pytest.raises(RuntimeError, match="not a CUDA OOM"):
+            generator.generate("Q1", "image_001", "fixed prompt", "fixed negative")
+        assert recovered == []
+        assert len(fake.calls) == 1
+    else:
+        artifact = generator.generate("Q1", "image_001", "fixed prompt", "fixed negative")
+        assert recovered == [True] and len(fake.calls) == 2
+        assert artifact.metadata["gpu_residency_fallback"] == "cuda_oom_stage_handoff"
+        assert artifact.image_bytes.startswith(b"\x89PNG")
+        assert [c['prompt'] for c in fake.calls] == ['fixed prompt', 'fixed prompt']
+        assert len({c['generator'].initial_seed() for c in fake.calls}) == 1
+
+
+def test_resident_sdxl_does_not_retry_cuda_oom_indefinitely(tmp_path):
+    import torch
+    class AlwaysOOM:
+        calls = 0
+        def __call__(self, **kwargs):
+            self.calls += 1
+            raise torch.cuda.OutOfMemoryError("persistent memory exhaustion")
+    fake = AlwaysOOM()
+    generator = SDXLImageGenerator(SDXLConfig(model_dir=tmp_path, device="cpu"), pipeline_factory=lambda _: fake)
+    generator.set_cuda_oom_recovery(lambda: True)
+    with pytest.raises(RuntimeError, match="persistent memory exhaustion"):
+        generator.generate("Q1", "image_001", "fixed prompt", "")
+    assert fake.calls == 2
+
+
 def test_sdxl_default_factory_raises_when_model_dir_is_missing(tmp_path):
     missing_model_dir = tmp_path / "missing-sdxl"
 

@@ -37,9 +37,11 @@ Sentence-BERT/
 *.safetensors
 .worktrees/
 .venv-qwen7b/
+.venv-pipeline/
 tmp_*.jsonl
 
 # Local migration records, private notes, and baseline archives.
 archive/
 migration/
 docs/research/*.pdf
+/2026-12-09-current-image-generation-issues.zh.md

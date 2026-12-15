@@ -76,6 +76,7 @@ def build_default_mainline_runtime(
     sdxl_guidance_scale: float = 7.5,
     sdxl_device: str = "cuda",
     skip_stage4: bool = False,
+    keep_image_models_on_gpu: bool = False,
 ) -> PipelineRuntime:
     """Build the single supported MMKGC mainline."""
 
@@ -152,6 +153,7 @@ def build_default_mainline_runtime(
         stage4_config=stage4_config,
         dataset_root=resolve_dataset_root(dataset_root),
         skip_stage4=skip_stage4,
+        keep_image_models_on_gpu=keep_image_models_on_gpu,
     )
     return PipelineRuntime(
         pipeline=pipeline,

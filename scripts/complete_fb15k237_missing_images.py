@@ -56,6 +56,7 @@ def prepare(args):
     config["runtime_kwargs"]["stage1_identity_mode"] = "semantic"
     config["runtime_kwargs"]["knowledge_stage_timeout_seconds"] = 300
     config["runtime_kwargs"]["relevance_fact_budget"] = 64
+    config["runtime_kwargs"]["keep_image_models_on_gpu"] = getattr(args, "keep_image_models_on_gpu", False)
     config.update(text_evidence_policy="original_long_descriptions_only; unscored_generated_texts_excluded",
                   scoring_status="not_evaluated")
     for path in (snapshots / "completion_runner.py", snapshots / "complete_mkgw_missing_images.py"):
@@ -93,6 +94,8 @@ def main():
     parser.add_argument("--sdxl-seed", type=int, default=20261213)
     parser.add_argument("--qwen-endpoint", default="http://127.0.0.1:12346/v1")
     parser.add_argument("--reranker-device", default="cuda:0")
+    parser.add_argument("--keep-image-models-on-gpu", action="store_true",
+                        help="For new jobs, keep Reranker and SDXL on GPU between stages.")
     parser.add_argument("--worker", type=Path)
     parser.add_argument("--check", type=Path)
     parser.add_argument("--check-services", action="store_true")

@@ -3,6 +3,14 @@
 原始缺图范围为 244 个实体，按 `entities.txt` 和 `image_alignment/missing_images.tsv`
 交叉核对。每实体生成目标为 3 张 SDXL 候选，不改写源图像索引或源数据。
 
+2026-12-15 的运行环境为项目 `.venv-pipeline/bin/python`，共享 `kb` 的 Torch/Diffusers，
+单独使用 Transformers 4.51.3 和 Tokenizers 0.21.4。当前 Qwen 服务地址为
+`http://127.0.0.1:12345/v1`，Qwen 服务环境保持原版本。
+新任务增加 `--keep-image-models-on-gpu` 可使 Reranker 和 SDXL 在阶段之间保留在 GPU，
+两者仍顺序推理。若发生 CUDA OOM，释放另一个模型的显存后只重试一次，后续恢复阶段间移入/移出。
+该开关同样可以通过 Python API 的 `keep_image_models_on_gpu=True` 设置。
+默认仍保留原有错峰驻留行为；恢复已冻结任务时需要有记录地更新其运行代码和配置，单加准备参数不改变旧配置。
+
 千问服务沿用物理 GPU 0、端口 12346；流水线默认使用物理 GPU 1。
 Qwen3-Reranker 和 SDXL 都在该卡上运行，并在 Stage 1／Stage 3 之间顺序移入和移出显存，
 避免两套模型同时驻留。补全进程使用 `outputs/_envs/fb15k-text` 的

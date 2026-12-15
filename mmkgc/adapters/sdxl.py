@@ -18,6 +18,18 @@ _MODEL_NAME = "stable-diffusion-xl-base-1.0"
 _MAX_TORCH_SEED = 2**63 - 1
 
 
+def is_cuda_oom(exc: BaseException) -> bool:
+    """Recognize CUDA OOM through the generator's diagnostic exception wrapper."""
+    import torch
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, torch.cuda.OutOfMemoryError):
+            return True
+        exc = exc.__cause__
+    return False
+
+
 @dataclass(frozen=True)
 class SDXLConfig:
     """Configuration for local Stable Diffusion XL image generation."""
@@ -102,6 +114,10 @@ class SDXLImageGenerator:
         self._pipeline_device = None
         self._edit_pipeline_factory = edit_pipeline_factory
         self._edit_pipeline = None
+        self._cuda_oom_recovery = None
+
+    def set_cuda_oom_recovery(self, callback: Callable[[], bool]) -> None:
+        self._cuda_oom_recovery = callback
 
     def _get_pipeline(self):
         if self._pipeline is None:
@@ -199,6 +215,19 @@ class SDXLImageGenerator:
         negative_prompt: str,
     ) -> GeneratedImageArtifact:
         """Generate a PNG artifact or fail the fixed image-generation mainline."""
+
+        try:
+            return self._generate(entity_key, candidate_id, positive_prompt, negative_prompt)
+        except Exception as exc:
+            if self._cuda_oom_recovery is None or not is_cuda_oom(exc) or not self._cuda_oom_recovery():
+                raise
+        # Retry outside the exception handler, releasing the failed call's tensor frames.
+        artifact = self._generate(entity_key, candidate_id, positive_prompt, negative_prompt)
+        artifact.metadata["gpu_residency_fallback"] = "cuda_oom_stage_handoff"
+        artifact.model_call["gpu_residency_fallback"] = "cuda_oom_stage_handoff"
+        return artifact
+
+    def _generate(self, entity_key, candidate_id, positive_prompt, negative_prompt):
 
         pipeline = self._get_pipeline()
         start_time = time.perf_counter()

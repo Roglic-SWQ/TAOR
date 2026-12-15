@@ -72,10 +72,14 @@ class MMKGCPipeline:
         stage4_config: str | Path | None = None,
         dataset_root: str | Path | None = None,
         skip_stage4: bool = False,
+        keep_image_models_on_gpu: bool = False,
     ):
         if type(skip_stage4) is not bool:
             raise ValueError("skip_stage4 must be a boolean")
+        if type(keep_image_models_on_gpu) is not bool:
+            raise ValueError("keep_image_models_on_gpu must be a boolean")
         self.skip_stage4 = skip_stage4
+        self.keep_image_models_on_gpu = keep_image_models_on_gpu
         self.candidate_budget = candidate_budget
         self.text_generator = text_generator
         self.image_prompt_generator = image_prompt_generator
@@ -84,6 +88,9 @@ class MMKGCPipeline:
         self.knowledge_planner = knowledge_planner if knowledge_planner is not None else semantic_planner
         self.evidence_reranker = evidence_reranker
         self.relation_planner = relation_planner
+        configure_recovery = getattr(image_generator, "set_cuda_oom_recovery", None)
+        if callable(configure_recovery) and keep_image_models_on_gpu:
+            configure_recovery(self._release_resident_reranker)
         if type(relevance_fact_budget) is not int or relevance_fact_budget <= 0:
             raise ValueError("relevance_fact_budget must be a positive integer")
         self.relevance_fact_budget = relevance_fact_budget
@@ -134,18 +141,35 @@ class MMKGCPipeline:
             raise
         from mmkgc.adapters.entity_identity import require_identity_grounding
         require_identity_grounding(knowledge, record)
-        if missing_mode == "image":
+        handoff = missing_mode == "image" and not self.keep_image_models_on_gpu
+        if handoff:
             offload_image = getattr(self.image_generator, "offload_to_cpu", None)
             if callable(offload_image):
                 offload_image()
-        try:
+        def rank():
             if knowledge.get("schema_version") in TRIPLE_SCHEMAS:
-                knowledge = rerank_knowledge_relevance(knowledge, self.evidence_reranker, missing_mode,
-                                                      fact_budget=self.relevance_fact_budget)
-            else:
-                knowledge = score_knowledge_evidence(knowledge, self.evidence_reranker)
+                return rerank_knowledge_relevance(knowledge, self.evidence_reranker, missing_mode,
+                                                 fact_budget=self.relevance_fact_budget)
+            return score_knowledge_evidence(knowledge, self.evidence_reranker)
+
+        try:
+            retry = False
+            try:
+                ranked = rank()
+            except Exception as exc:
+                from mmkgc.adapters.sdxl import is_cuda_oom
+                if not (missing_mode == "image" and self.keep_image_models_on_gpu and is_cuda_oom(exc)):
+                    raise
+                self.keep_image_models_on_gpu = False
+                offload_image = getattr(self.image_generator, "offload_to_cpu", None)
+                if not callable(offload_image):
+                    raise
+                offload_image()
+                print("GPU residency fallback: reranking exhausted CUDA memory; using stage handoff.", flush=True)
+                retry = True
+            knowledge = rank() if retry else ranked
         finally:
-            if missing_mode == "image":
+            if missing_mode == "image" and not self.keep_image_models_on_gpu:
                 offload_reranker = getattr(self.evidence_reranker, "offload_to_cpu", None)
                 if callable(offload_reranker):
                     offload_reranker()
@@ -157,6 +181,16 @@ class MMKGCPipeline:
         model_calls.extend(getattr(self.evidence_reranker, "calls", [])[evidence_call_start:])
         model_calls.extend(getattr(self.relation_planner, "calls", [])[relation_call_start:])
         return PreparedEntity(record, missing_mode, coarse, knowledge, selection, reasoning, model_calls)
+
+    def _release_resident_reranker(self) -> bool:
+        """Retry an SDXL CUDA OOM once after releasing the other model's weights."""
+        offload = getattr(self.evidence_reranker, "offload_to_cpu", None)
+        if not self.keep_image_models_on_gpu or not callable(offload):
+            return False
+        self.keep_image_models_on_gpu = False
+        offload()
+        print("GPU residency fallback: SDXL exhausted CUDA memory; using stage handoff.", flush=True)
+        return True
 
     def finish(self, prepared: PreparedEntity, *, generation_result: dict[str, Any] | None = None) -> dict[str, Any]:
         """Observe candidates and perform at most one candidate-local factual repair."""

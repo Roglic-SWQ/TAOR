@@ -55,6 +55,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Maximum facts selected by Stage 2; the model may choose fewer.")
     parser.add_argument("--skip-stage4", action="store_true",
                         help="Save generated candidates without scoring or Reflect; Stage 4 can run later.")
+    parser.add_argument("--keep-image-models-on-gpu", action="store_true",
+                        help="Keep Reranker and SDXL on GPU between stages; CUDA OOM restores stage handoff.")
     parser.add_argument(
         "--continue-on-error", action="store_true",
         help="Record failed entities and test the remaining records; exit nonzero if any fail.",
@@ -148,6 +150,7 @@ def main(argv: list[str] | None = None) -> int:
         max_selected_facts=args.max_selected_facts,
         relevance_fact_budget=args.relevance_fact_budget,
         skip_stage4=args.skip_stage4,
+        keep_image_models_on_gpu=args.keep_image_models_on_gpu,
         stage1_reranker_model_dir=args.stage1_reranker_model_dir,
         stage1_reranker_device=args.stage1_reranker_device,
         stage1_reranker_max_length=args.stage1_reranker_max_length,
