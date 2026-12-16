@@ -158,7 +158,8 @@ class StrictJsonStagePlanner:
                 parent = KNOWLEDGE_REQUEST_CONTEXT.get() or {}
                 deadline = min(parent.get("deadline", float("inf")),
                                time.perf_counter() + self.knowledge_stage_timeout_seconds)
-                token = KNOWLEDGE_REQUEST_CONTEXT.set({**parent, "deadline": deadline})
+                token = KNOWLEDGE_REQUEST_CONTEXT.set({**parent, "deadline": deadline,
+                                                       "source_recovery_state": {"repetition_resplits": 0}})
                 from mmkgc.adapters.source_fact_validation import SOURCE_FACT_REVIEW_CACHE
                 review_token = SOURCE_FACT_REVIEW_CACHE.set({})
                 try:
@@ -319,7 +320,11 @@ class StrictJsonStagePlanner:
             )
             from mmkgc.adapters.image_batches import merge_image_batches
             depth = inputs.get('text_extraction_batch', {}).get('recovery_depth', 0)
-            batches = resplit_text_source_batch(inputs) if depth < MAX_SOURCE_RECOVERY_DEPTH else []
+            state = (KNOWLEDGE_REQUEST_CONTEXT.get() or {}).get('source_recovery_state', {})
+            repetition_limited = str(exc) == 'repeated_triples' and state.get('repetition_resplits', 0) >= 1
+            batches = resplit_text_source_batch(inputs) if depth < MAX_SOURCE_RECOVERY_DEPTH and not repetition_limited else []
+            if str(exc) == 'repeated_triples' and batches:
+                state['repetition_resplits'] = state.get('repetition_resplits', 0) + 1
             exc.model_call['source_recovery'] = {
                 'reason': str(exc), 'status': 'resplitting' if batches else 'partial',
                 'max_depth': MAX_SOURCE_RECOVERY_DEPTH,
@@ -333,7 +338,8 @@ class StrictJsonStagePlanner:
                     'source_char_start': span.get('source_char_start', 0),
                     'source_char_end': span.get('source_char_end', len(task.text)),
                     'recovery_depth': depth, 'reason': str(exc),
-                    'stop_reason': 'depth_limit' if depth >= MAX_SOURCE_RECOVERY_DEPTH else 'minimum_span',
+                    'stop_reason': 'repetition_resplit_limit' if repetition_limited else
+                                   'depth_limit' if depth >= MAX_SOURCE_RECOVERY_DEPTH else 'minimum_span',
                 }
                 result = self._preserve_text_recovery(inputs, frozen,
                     rejected=getattr(exc, 'rejected_source_rows', ()), unresolved_spans=[unresolved])
@@ -626,6 +632,8 @@ class StrictJsonStagePlanner:
         context = {key: parent[key] for key in ("image_input", "image_input_metadata", "image_description_model_call_ref",
                    "media_inputs", "media_input_metadata", "media_description_model_call_refs",
                    "image_description_model_call_refs", "image_extraction_batch") if key in parent}
+        if "source_recovery_state" in parent:
+            context["source_recovery_state"] = parent["source_recovery_state"]
         for key in ("image_input_metadata", "image_description_model_call_ref", "media_input_metadata", "media_description_model_call_refs",
                     "image_description_model_call_refs", "image_extraction_batch"):
             if key in context:

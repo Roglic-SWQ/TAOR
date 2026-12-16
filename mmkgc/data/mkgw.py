@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from mmkgc.data.contracts import EntityRecord, build_modality_completion_policy
+from mmkgc.data.text_sources import text_source_issue
 from mmkgc.utils import slugify
 
 GRAPH_SPLIT_FILES = {
@@ -72,6 +73,7 @@ class MKGWDataStore:
         self.entity_id_to_uri, self.entity_uri_to_id = self._load_mapping("entity2id.txt")
         self.relation_id_to_uri, self.relation_uri_to_id = self._load_mapping("relation2id.txt")
         self.entity_info = _load_json(self.dataset_dir / "entity_info.json", {})
+        self.text_source_selection = {}
         self.entity_texts = self._load_entity_texts()
         self.relation_info = _load_json(self.dataset_dir / "relation_info.json", {})
         self._image_indexes = [
@@ -148,7 +150,11 @@ class MKGWDataStore:
         entity_key = self.entity_key(entity_id)
         metadata = self.entity_info.get(entity_key, {})
         label = metadata.get("label") or entity_key
-        description = self.entity_texts.get(entity_key) or metadata.get("description") or ""
+        description = self.entity_texts.get(entity_key)
+        if not description:
+            short = metadata.get("description") or ""
+            issue = text_source_issue(short, label, metadata.get("aliases", ()))
+            description = "" if issue in {"disambiguation", "different_opening_subject"} else short
         return {"label": label, "description": description}
 
     def _load_entity_texts(self) -> Dict[str, str]:
@@ -164,7 +170,17 @@ class MKGWDataStore:
                 entity_key = (row.get("entity_key") or "").strip()
                 abstract = " ".join((row.get("abstract") or "").split())
                 if entity_key and abstract:
-                    texts[entity_key] = abstract
+                    metadata = self.entity_info.get(entity_key, {})
+                    label = metadata.get("label") or entity_key
+                    short = metadata.get("description") or ""
+                    issue = text_source_issue(abstract, label, metadata.get("aliases", ()), short_description=short)
+                    fallback = not text_source_issue(short, label, metadata.get("aliases", ()))
+                    self.text_source_selection[entity_key] = {
+                        "selected_source": "entity_texts.tsv" if not issue else "entity_info.json" if fallback else "none",
+                        "abstract_status": row.get("abstract_status"), "abstract_issue": issue,
+                        "fallback_used": bool(issue and fallback), "policy": "checked_abstract_then_short_v1"}
+                    if not issue:
+                        texts[entity_key] = abstract
         return texts
 
     def image_path(self, entity_id: int) -> Optional[str]:

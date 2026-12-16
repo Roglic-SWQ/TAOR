@@ -51,7 +51,7 @@ def test_matching_names_alone_cannot_pass_source_review_or_populate_cache(prepar
     server.transform = names_only
     reviewed = review_row(row, reviewer, root)
     assert reviewed["reference_review"]["status"] == "error"
-    assert "names alone" in reviewed["reference_review"]["error_message"]
+    assert "Review JSON contract failed" in reviewed["reference_review"]["error_message"]
     assert len(server.requests) == 2
     assert not list(reviewer.cache_dir.glob("*.json"))
 
@@ -328,3 +328,35 @@ def test_monochrome_visible_text_may_literally_contain_a_color_word(prepared):
     review = review_row(row, reviewer, root)["assets"][0]["review"]
     assert review["decision"] == "identity_material"
     assert not review["visual"]["program_reasons"]
+
+
+def test_explicit_subject_citations_are_collected_without_requiring_duplicate_model_copying(prepared):
+    root, row, reviewer, server = prepared
+
+    def omit_repeated_subject_id(task, result, inputs):
+        if task == "reference_usage":
+            result["evidence_ids"] = [e["id"] for e in inputs["evidence"] if e["kind"] == "asset_statement"]
+        return result
+
+    server.transform = omit_repeated_subject_id
+    result = review_row(row, reviewer, root)
+    assert result["assets"][0]["appearance_reference_approved"]
+    call = result["reference_review"]["calls"][-1]
+    assert len(call["attempts"]) == 1
+    assert "evidence_ids: included explicitly selected subject citations" in call["attempts"][0]["normalizations"]
+    assert set(call["result"]["subject_evidence_ids"]) <= set(call["result"]["evidence_ids"])
+
+
+def test_collecting_subject_citations_never_hides_unknown_ids(prepared):
+    root, row, reviewer, server = prepared
+
+    def invent_subject_id(task, result, inputs):
+        if task == "reference_usage":
+            result["subject_evidence_ids"] = ["S999"]
+        return result
+
+    server.transform = invent_subject_id
+    result = review_row(row, reviewer, root)
+    assert result["assets"][0]["review_status"] == "error"
+    assert not result["assets"][0]["appearance_reference_approved"]
+    assert len(server.requests) == 4

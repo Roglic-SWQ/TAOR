@@ -55,7 +55,8 @@
    按每条观察 ID 输出唯一的 `detail_permissions`：`allow`、`forbid` 或 `context_required`，
    分别表示可借鉴、禁止借鉴、需结合具体生成场景确认。不会从参考图新增图谱事实。
    用途审核的 `evidence_ids` 只引用文件标题、声明或描述的 S 编号；
-   `subject_evidence_ids` 单独引用文件说明或对象名，必须同时出现在文件来源引用中；
+   `subject_evidence_ids` 单独引用文件说明或对象名，程序将这些已选 ID 合并到文件来源引用中，
+   保留原始响应和合并记录，不要求模型重复抄写同一引用；未知 ID 仍不能通过校验。
    `asset_time_evidence_ids` 与 `target_time_evidence_ids` 分别说明素材时期和目标时间约束。
    `detail_permissions.observation_id` 引用 V 编号，实体介绍不能替代图片主体来源证据。
    主体关系区分目标本体、目标局部、关联场所、代表性示例和无关主体；校园不直接视为组织本体。

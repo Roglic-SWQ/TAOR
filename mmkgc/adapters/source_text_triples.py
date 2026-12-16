@@ -58,8 +58,6 @@ def bind_target_triple(triple, label):
 
 def source_response_recovery_reason(raw, network_attempts):
     """Detect truncation and repeated complete triples without salvaging output."""
-    if network_attempts and network_attempts[-1].get('finish_reason') == 'length':
-        return 'output_token_limit'
     seen = {}
     for match in re.finditer(r'\{[^{}]{1,1800}\}', raw):
         try:
@@ -72,6 +70,10 @@ def source_response_recovery_reason(raw, network_attempts):
             seen[key] = seen.get(key, 0) + 1
             if seen[key] >= 4:
                 return 'repeated_triples'
+    if network_attempts and network_attempts[-1].get('finish_reason') == 'client_repetition':
+        return 'repeated_triples'
+    if network_attempts and network_attempts[-1].get('finish_reason') == 'length':
+        return 'output_token_limit'
     return None
 
 

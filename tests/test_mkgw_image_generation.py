@@ -21,6 +21,9 @@ _spec.loader.exec_module(runner)
 
 @pytest.fixture
 def project(tmp_path, monkeypatch):
+    # Load the real package before prepare() places the synthetic project first.
+    import mmkgc.data
+
     root = tmp_path / "project"
     dataset = root / "datasets/MKG-W"
     (dataset / "image_alignment").mkdir(parents=True)

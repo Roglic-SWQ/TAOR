@@ -1,0 +1,1733 @@
+MMKGC｜图片素材审核分析｜2026-12-15
+
+
+
+
+图片素材审核机制与多类型样本实测分析报告
+审核版本：reference_asset_review_v6｜报告日期：2026 年 12 月 15 日｜时间均采用
+Asia/Shanghai（UTC+8）
+
+本报告依据本地源码、已保存的模型响应与程序生效结果、8 张图像输入预览编写。范围是独立图片搜索/采集
+模块的实体一致性和参考使用审核；不属于违法内容、版权或人脸隐私的综合审核。报告整理阶段没有追加模
+型调用，也没有更改审核规则。
+
+核心发现：7 个实体、8 张图片全部完成流程，但最终为 7 张待确认、1 张身份/标识素材候选；0 张外观参
+考、0 条直接可用细节。保守闸门发挥了作用，同时模型用途选择、观察内容质量、时间语义和类型覆盖仍存
+在明显缺口。
+
+指标                 本次实测
+
+模型申请的素材用途          8/8 均为 identity_material
+
+程序生效用途             uncertain 7；identity_material 1；appearance_reference 0；scene_example 0
+
+逐条观察               57 条：模型申请 allow 56 条、forbid 1 条
+
+程序生效细节             context_required 55 条；forbid 2 条；allow 0 条
+
+自动使用与生成接入          8/8 auto_use_allowed=false；本模块未接入生成链路
+
+流程/证据完整性           7 个实体 reviewed；最终 review_error 0；8 张下载文件哈希验证通过
+
+样本定位               有意挑选的多类型诊断样本，不是随机样本；不能据此计算总体准确率
+
+
+
+阅读顺序建议：先看第 4 节总表，再按图片看第 5 节；每例都把“模型建议”“程序结论”“分析备注”分
+开。英文模型原话和重复观察均保留，便于检查模型是否实际看清和规则为何拦截。
+
+
+
+
+                                                                                            第1页
+MMKGC｜图片素材审核分析｜2026-12-15
+
+
+
+
+1. 报告口径与当前能力
+术语/字段                  准确含义
+
+reviewed               模型请求、协议检查和程序策略已完成，不等于图片内容正确或已批准使用。
+
+来源 pass                本地实体说明与 Wikidata 描述/类型在当前规则下可接受，不证明图中每个像素就是目标。
+appearance_reference   可作为具体实体外观参考的素材候选，仍受细节权限、时期和后续使用语境限制。
+scene_example          表现类别、概念、活动或局部场景的例子，不定义抽象实体的固定外观。
+identity_material      与目标明确关联的标志/海报身份素材候选，不等于具体实体外观或自动使用权限。
+uncertain /            分别是素材整体待确认、某项细节需结合目标任务确认；不宜解释为确认错误。
+context_required
+forbid / allow         细节的当前禁止/可借鉴权限。allow 也是有证据和时期范围的细节权限，不等于
+                       auto_use_allowed。
+
+
+
+当前结构能描述照片、标志、海报、图解、地图等媒介，以及人物、地点、组织、职业、类别、概念等实体。
+能否进入某用途，要同时满足来源、主体关系、清晰度、媒介和时间条件。当前程序没有通用的图片事实真值
+裁判，也没有完整的实体本体推理。
+
+
+
+
+                                                                        第2页
+MMKGC｜图片素材审核分析｜2026-12-15
+
+
+
+
+2. 实际审核链路与模型能看到什么
+步骤                   实际输入与处理                           主要限制
+
+采集和身份对齐              精确核对 Wikidata P646 与本地 MID；直接读取   精确 ID 对齐证明实体记录关联；P18/P154 挂接
+                     P18 图片、P154 标志、P3383 海报；保留原始声     不直接证明当前照片用途和目标时期。
+                     明和 Commons 元数据。
+
+图像准备                 检查文件路径/哈希；EXIF 方向矫正；透明图合成         本报告插图为准备后的输入预览。白底可能是预处
+                     白底；缩略到不超过 1024 像素；转换为 PNG 供       理结果，不是原素材背景事实。
+                     模型观察。
+
+来源语义                 只读文本：本地说明、Wikidata 描述/别名/类型/属     不看图。要求引用本地描述及 Wikidata 描述/类
+source_semantics     性等，输出 family、scope、来源结论与证据引       型，不允许只靠名称相似。
+                     用。
+
+盲观察                  看图和通用观察指令；不提供目标名称、QID、文           仍是同一 Qwen2-VL 模型；“不提供目标名”不
+blind_visual_obser   件标题或来源判定。输出媒介、主体、可见性、颜            等于模型不会自行识别地标或标志。
+vation
+                     色、面部和最多 8 条结构化观察。
+
+用途                   只读来源判定、文件证据和上一步视觉描述，申请            该步骤不再次看图；错误或遗漏的盲观察会被传
+reference_usage      素材用途并逐条给 V 证据分配权限。                递。
+
+程序约束与报告              验证结构/引用、类型约束、主体证据、时间证             按顺序短路返回，program_reasons 通常不是所
+                     据、媒介、颜色/面部冲突；分别计算素材决策与            有问题的完整清单；不会自动改选任意替代用途。
+                     逐条细节权限，写入检查点。
+
+
+
+三项任务均由 Qwen/Qwen2-VL-7B-Instruct 完成，temperature=0；source/blind/use 的 max_tokens 分别为
+1100/2400/1800。使用 JSON Schema 与 guided_json 约束输出，并进行程序侧校验。这是任务分离，不是
+三个独立模型交叉投票。
+
+每条观察包含 text、category、subject、visibility、attribute、temporal_scope；用途阶段必须恰好覆盖全部 V
+ID。结构检查可以证明字段/引用合规，不能证明“面部、服装、文字”等类别的语义标注正确。
+
+S 编号属于某个实体/资产的来源证据，V 编号属于某张图片的视觉观察；编号不是全局唯一。报告的引文应连
+同案例编号使用。完整证据及已保存结果见 report_materials.json 与原始实体检查点。
+
+
+
+
+                                                                                   第3页
+MMKGC｜图片素材审核分析｜2026-12-15
+
+
+
+
+3. 程序闸门、优先级与现有边界
+
+3.1 素材准入顺序
+    先检查时间结论是否引用了素材侧与目标侧的合格证据；不足时将 compatible/mismatch 改为 unknown。
+     这里主要验证证据资格，不是完整时间区间演算。
+    来源非 pass 先阻断；再处理主体冲突/未知/关联主体，随后要求文件说明证据。exact_target 还需
+     explicit_caption，并命中目标名称/别名锚点。
+    再检查视觉矛盾、主体数量/类别、清晰度和已确认时期冲突。
+    申请 appearance_reference 时，标志/海报改为身份素材，类别/概念/局部/关联地点/图解等改为场景示
+     例；具体外观还要求实例级人物/地点/实物、清楚照片、匹配可见主体，人物需单一主体且时期兼容。
+    申请 identity_material 时，实际媒介必须是标志/海报且指向确切目标。普通照片或图解申请此用途会待确
+     认。当前不会自动把错误申请改选为另一个合适用途。
+    外观候选若最终没有一条 allow，仍降为待确认；所有路径都不授予 auto_use_allowed。
+
+
+3.2 细节权限顺序
+程序按下列顺序限制每条观察；原先为 forbid 的条目不会被升级。整体拒绝→全部 forbid；细节不清楚/未知归
+属/其他主体→forbid；面部不可见却描述面部→forbid；整体 uncertain→context_required；时间不足
+→context_required；场景示例、背景、身份素材的非文字符号、非核心外观等继续受限。allowed_details 只
+从最终 allow 派生。
+
+因为采用顺序判断，程序可能只记下 material_not_admitted，而未继续给出该细节的背景/时间问题。反过
+来，保留原模型 forbid 时也可能追加时间原因；不能据原因列表把该 forbid 归功于新的程序识别。
+
+
+3.3 类型、时间、像素与协议的边界
+方面           当前已做                           尚未解决
+
+P31 类型       对 human、职业、音乐形式、化学类别、电影        不是 P279 本体闭包。公司类型等未覆盖时仍依赖模
+             等少数 QID/精确英文类型设硬约束；检查全部        型；Fox organization/class 本次通过。
+             已采集 P31。
+
+时间证据         识别 1000—2999 年；素材侧接收           字段名/年份资格不等于事件语义正确；上传时间可混
+             DateTimeOriginal、含年份的          入；没有完整版本有效区间比较。采集端目前没有收
+             ImageDescription、带时间限定的媒体声明；   P570、P576，审核器虽能识别也常无可用数据。
+             目标侧接收含年份的本地描述及出生/死亡/成
+             立/解散/发表属性。
+
+像素与观察矛盾      以最大 RGB 通道差≤2 判单色；单色图配彩        最大值对少量噪点敏感；色相词表有限，且只检查
+             色/色相断言及不可见脸部配面部观察时拦截。          attribute=color，属性错填可漏检；不是双向颜色真值验
+                                            证。
+
+结构/引用        字段枚举、S/V 引用范围、逐条覆盖、重复矛         相同权限的重复观察没有有效去重；存在的证据 ID 不
+             盾权限等校验；保留原始响应及协议归一化记           代表引文确实支持结论；自由理由可能矛盾或截断。
+             录。
+
+缓存           新键绑定完整任务输入、提示、Schema、模         旧缓存兼容查找核对任务提示/版本、模型/地址和像
+             型/地址、系统指令、预处理像素；实体签名含          素，并按当前 Schema/策略重验，但未独立比较
+             审核和策略实现哈希；旧 v5 结果不能直接当         SYSTEM；仍需区分失败历史、代码快照和缓存命中耗
+             v6 授权。                         时。
+
+                                                                             第4页
+MMKGC｜图片素材审核分析｜2026-12-15
+
+
+
+本次执行中收紧了来源引用枚举，避免模型只选标签；还把模型已显式选入 subject_evidence_ids、却漏写到
+冗余 evidence_ids 的合法引用同步进去，并记录归一化。该修正不新增、猜测或丢弃来源证据。请求收到不
+合协议响应时最多进行一次纠正；超时等运行错误保留记录，不能计作审核结论。
+
+
+
+
+                                                        第5页
+MMKGC｜图片素材审核分析｜2026-12-15
+
+
+
+
+4. 8 张图片总览与结果解释
+样本                   媒介   v5 保存结论   v6 生效结论   细节          首要程序原因
+
+1 Carroll O'Connor   照片   外观参考      待确认       6 需确认 / 0   identity_material_requires_symbolic_media
+                                              禁止
+2 Presenter-GB       照片   待确认       待确认       8 需确认 / 0   temporal_conclusion_not_grounded、source
+                                              禁止          _type_conflict:S017、source_type_conflict:S
+                                                          018、source_semantics_not_passed
+3 A cappella         照片   待确认       待确认       7 需确认 / 1   source_type_conflict:S071、source_type_co
+                                              禁止          nflict:S072、source_semantics_not_passed
+4 Carbohydrate       图解   身份/标识素    待确认       8 需确认 / 0   identity_material_requires_symbolic_media
+                          材                   禁止
+5 Brixton            照片   外观参考      待确认       8 需确认 / 0   identity_material_requires_symbolic_media
+                                              禁止
+6 Moscow State       照片   待确认       待确认       8 需确认 / 0   identity_material_requires_symbolic_media
+University
+                                              禁止
+7 Fox Searchlight    照片   身份/标识素    待确认       8 需确认 / 0   exact_subject_not_grounded
+Pictures
+                          材                   禁止
+8 Fox Searchlight    标志   身份/标识素    身份/标识素    2 需确认 / 1   无
+Pictures
+                          材         材         禁止
+
+
+
+7 张待确认的直接原因分布：4 张申请身份素材但媒介不符（1、4、5、6），2 张来源类型冲突（2、3），1
+张片场缺少确切主体证据（7）；第 8 张保留身份候选。这是首要阻断原因分组，不能代替对全部问题的检
+查。
+
+v5 列仅用于定位变化，不能视为真值或旧版准确率。此次同时改变了提示、结构、模型重跑和程序规则，样
+本也非随机；因此不能从前后差异推断某一条改动的独立效果。本次最明确的证据是：最终权限受到约束，但
+原始观察和模型用途选择仍需改进。
+
+
+
+
+                                                                                                 第6页
+MMKGC｜图片素材审核分析｜2026-12-15
+
+
+
+
+5. 每张图片的审核细节
+下列“模型原话”保留英文、重复和不完整尾句；中文说明属于报告分析。来源描述较长时会明确标注节选；
+主体说明及时间证据按已保存内容引用，属性时间条目仅省略 statement_id 等溯源包装，完整值仍在材料
+JSON。
+
+5.1 Carroll O'Connor
+
+
+
+
+图 1：模型实际输入预览；源文件：File:Carrol O'Connor as Archie Bunker.JPG
+
+检查项                       记录
+
+实体与文件                     /m/01kkx2 → Q555487
+                          File:Carrol O'Connor as Archie Bunker.JPG
+来源类型/范围                   person / individual；程序：来源语义通过
+
+来源引用                      本地 S002、S003、S004；Wikidata S012、S014、S022；类型 S063
+
+盲观察总览                     媒介 photograph；主体 a man；类别 person；数量 one；可见性 clear；面部 clear
+
+颜色                        模型 monochrome；程序像素判定 color
+
+主体绑定建议                    exact_target / explicit_caption；主体证据 S068
+
+时间建议 → 生效                 compatible → compatible；素材引用 S070；目标引用 S065
+
+用途建议 → 生效                 identity_material → uncertain
+
+有效权限                      allowed_details=[]；auto_use_allowed=false；appearance_reference_approved=false
+
+
+
+来源阶段模型理由（原话）：
+
+Both the local and Wikidata evidence agree on the individual's occupation as an actor, with the local description
+providing additional context about his career and roles.
+
+来源中的全部 P31 类型证据：S063 {"label": "human", "qid": "Q5"}
+
+
+
+
+                                                                                                                    第7页
+MMKGC｜图片素材审核分析｜2026-12-15
+
+来源描述示例                      已引用内容（较长则节选）
+
+S002 / local_description    Carroll O'Connor was an American actor, producer and director whose television career spanned
+                            four decades.
+S012 /                      actor estatunidenc
+wikidata_description
+
+
+
+用途阶段模型理由（原话）：
+
+The photograph clearly depicts Carroll O'Connor as Archie Bunker from All in the Family, with visible details that match
+the target's description and the provided evidence
+
+主体/时间证据                              保存内容
+
+S065 / wikidata_attribute / P569     {"property": "P569", "value": {"after": 0, "before": 0, "calendarmodel":
+模型目标时间引用                             "http://www.wikidata.org/entity/Q1985727", "precision": 11, "time": "+1924-08-
+                                     02T00:00:00Z", "timezone": 0}, "qualifiers": {}}
+S067 / asset_statement /             {"property": "P18", "statement": {"id": "q555487$D89F0C5C-F285-490B-9247-
+已采集的带时限媒体声明                          D38389E19C08", "mainsnak": {"datatype": "commonsMedia", "datavalue": {"type":
+                                     "string", "value": "Carrol O'Connor as Archie Bunker.JPG"}, "hash":
+                                     "3e3448d579ddccd0b3058057e194bc1ad38a7407", "property": "P18", "snaktype":
+                                     "value"}, "qualifiers": {"P585": [{"datatype": "time", "datavalue": {"type": "time", "value":
+                                     {"after": 0, "before": 0, "calendarmodel": "http://www.wikidata.org/entity/Q1985727",
+                                     "precision": 9, "time": "+1975-00-00T00:00:00Z", "timezone": 0}}, "hash":
+                                     "8d820f875d7ded06e0ac38d88b44df5cd4b81d24", "property": "P585", "snaktype":
+                                     "value"}]}, "qualifiers-order": ["P585"], "rank": "normal", "type": "statement"}}
+S068 / asset_metadata /              Photo of Carroll O'Connor as Archie Bunker from the television program All In the
+ImageDescription                     Family .
+名称锚点=true
+模型主体引用
+S070 / asset_metadata /              26 November 1975 As long as new episodes of the show were being aired, CBS had
+DateTimeOriginal                     the right to air older episodes of the program. They exercised this right until the show
+名称锚点=false                           went out of production in 1979.
+模型素材时间引用
+
+
+
+程序最终原因：identity_material_requires_symbolic_media：模型申请了身份/标识用途，但图片不是标志或
+海报
+
+全部逐条观察与权限（每条保留，不对模型重复内容做事后合并）：
+
+观察       模型观察原文与结构标注                                             模型申请 → 程序生效 / 原因
+
+V001     a man                                                   allow → context_required
+         释义：一名男性                                                 material_not_admitted：素材整体待确认，细节不能直接放行
+         分类 subject_appearance；属性 face；归属                        模型申请理由：The subject is clearly visible as a man in the
+         main_subject；可见性 clear；时期范围                             photograph, matching the target's description of Carroll
+         capture_only                                            O'Connor as Archie Bunker from All in the Family
+
+V002     wearing a plaid shirt                                   allow → context_required
+         释义：穿格子衬衫                                                material_not_admitted：素材整体待确认，细节不能直接放行
+         分类 subject_appearance；属性 face；归属                        模型申请理由：The subject is wearing a plaid shirt, which is
+         main_subject；可见性 clear；时期范围                             consistent with the attire of Archie Bunker
+         capture_only
+V003     smiling                                                 allow → context_required
+         释义：微笑                                                   material_not_admitted：素材整体待确认，细节不能直接放行
+         分类 subject_appearance；属性 face；归属                        模型申请理由：The subject is smiling, which is a common
+         main_subject；可见性 clear；时期范围                             expression for Archie Bunker
+         capture_only
+
+
+
+                                                                                                                                第8页
+MMKGC｜图片素材审核分析｜2026-12-15
+
+观察      模型观察原文与结构标注                              模型申请 → 程序生效 / 原因
+
+V004    holding a pipe                           allow → context_required
+        释义：手持烟斗                                  material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 subject_appearance；属性 face；归属         模型申请理由：The subject is holding a pipe, which is a prop
+        main_subject；可见性 clear；时期范围              often associated with Archie Bunker
+        capture_only
+V005    with a ring on his finger                allow → context_required
+        释义：手指戴戒指                                 material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 subject_appearance；属性 face；归属         模型申请理由：The subject has a ring on his finger, which is
+        main_subject；可见性 clear；时期范围              a detail that can be observed in the photograph
+        capture_only
+V006    in a studio setting                      allow → context_required
+        释义：位于摄影棚/演播室环境                           material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 lighting_composition；属性 face；归属       模型申请理由：The subject is in a studio setting, which is
+        background；可见性 clear；时期范围 capture_only   consistent with the photograph being taken in a studio
+
+
+
+模型列出的限制（原话，未经本报告认定为正确）：
+
+    unknown background details
+    unknown studio setting
+    unknown facial expression
+
+分析备注与建议核对点（不是新的使用授权）：
+
+    可见的是人物及其服装、手持物和表情。模型把格子衬衫、烟斗、戒指、摄影环境等全部填为 face，字段
+     合法但属性含义错误；面部可见检查无法拦住这种错标。
+    另一个需核对的视觉事实是 holding a pipe：原图手持物更像雪茄，未见典型烟斗斗钵，模型存在误读嫌
+     疑。原始观察保留在表中，但不能因角色常用道具的解释就接受该名称。
+    smiling 与 unknown facial expression 同时出现，in a studio setting 与 unknown studio setting 同时出现。
+     当前程序没有对自由文本做语义矛盾校验。
+    来源明确是演员扮演 Archie Bunker 的剧照。角色服装、道具、表情属于这次拍摄，不能自动成为演员跨
+     时期的固定特征；模型给出的“常见表情/角色一致”理由不是额外视觉证据。
+    模型申请 identity_material，程序因此拦在媒介用途检查。当前结果不是“人物认错”，也不是由黑白检
+     测直接造成的拒绝。可探索受时期和角色约束的外观候选，但尚未重新批准。
+    图像肉眼呈黑白效果，程序却判 color：最大通道差 19，但 99.9 分位差为 0，通道差超过 2 的像素仅约
+     0.00225%。当前最大值阈值容易被极少量压缩噪点影响。
+    时期 compatible 只引用 1975 年文件时间和 1924 年出生日期；这不能证明目标任务所需年代、年龄或角
+     色版本均匹配。
+
+
+
+
+                                                                                                          第9页
+MMKGC｜图片素材审核分析｜2026-12-15
+
+
+5.2 Presenter-GB
+
+
+
+
+图 2：模型实际输入预览；源文件：File:US Navy 070702-N-8110K-002 New England Cable News television anchor, Karen Meyers
+speaks to Commander, Naval Sea Systems Command, Vice Adm. Paul Sullivan about the Navy's role in the global war on terrorism.jpg
+
+检查项                         记录
+
+实体与文件                       /m/015cjr → Q947873
+                            File:US Navy 070702-N-8110K-002 New England Cable News television anchor, Karen Meyers
+                            speaks to Commander, Naval Sea Systems Command, Vice Adm. Paul Sullivan about the
+                            Navy's role in the global war on terrorism.jpg
+来源类型/范围                     occupation / individual；程序：待确认
+
+来源引用                        本地 S002、S003、S004；Wikidata S010、S013、S017；类型 S018
+
+盲观察总览                       媒介 photograph；主体 two individuals；类别 person；数量 multiple；可见性 clear；面部 clear
+
+颜色                          模型 color；程序像素判定 color
+
+主体绑定建议                      exact_target / explicit_caption；主体证据 S023
+
+时间建议 → 生效                   compatible → unknown；素材引用 S025；目标引用 无
+
+用途建议 → 生效                   identity_material → uncertain
+
+有效权限                        allowed_details=[]；auto_use_allowed=false；appearance_reference_approved=false
+
+
+
+来源阶段模型理由（原话）：
+
+The local and Wikidata evidence both describe the occupation of a presenter, host, or hostess responsible for running
+public events, including television programs, and the evidence includes type_evidence_ids for the occupation.
+
+来源中的全部 P31 类型证据：S017 {"label": "media profession", "qid": "Q58635633"}；S018 {"label":
+"position", "qid": "Q4164871"}
+
+来源描述示例                      已引用内容（较长则节选）
+
+S002 / local_description    A presenter, host, or hostess, is a person or organization responsible for the running of a public
+                            event.
+S010 /                      person who introduces or hosts television programs
+wikidata_description
+
+
+
+
+                                                                                                                           第 10 页
+MMKGC｜图片素材审核分析｜2026-12-15
+
+用途阶段模型理由（原话）：
+
+The image is a still photograph of a television anchor speaking to a naval officer, and the text 'Good Morning Live' is
+visible, which can be associated with the subject
+
+主体/时间证据                             保存内容
+
+S023 / asset_metadata /             BOSTON (July 2, 2007) - New England Cable News television anchor, Karen Meyers
+ImageDescription                    speaks to Commander, Naval Sea Systems Command, Vice Adm. Paul Sullivan about
+名称锚点=true                           the Navy’s role in the global war on terrorism. Sullivan’s visit to Boston during Boston
+                                    Navy Week included a vigorous schedule of appearances and speaking engagements
+模型主体引用
+                                    on the future of Navy ships and systems. Boston Navy Week is one of 26 Navy Weeks
+                                    planned across America in 2007. Navy Weeks are designed to show Americans the
+                                    investment they have made in their Navy and increase awareness in cities that do not
+                                    have a significant Navy presence. U.S. Navy photo by Chief Mass Communication
+                                    Specialist Dave Kaylor (RELEASED)
+S025 / asset_metadata /             Taken on 2 July 2007
+DateTimeOriginal
+名称锚点=false
+模型素材时间引用
+
+
+
+程序最终原因：temporal_conclusion_not_grounded：模型的时期结论缺少符合当前规则的两侧时间引用，程
+序改为未知；source_type_conflict:S017：P31 类型约束与模型实体类型/范围冲突；
+source_type_conflict:S018：P31 类型约束与模型实体类型/范围冲突；source_semantics_not_passed：来源
+的实体类型/范围未通过程序约束
+
+全部逐条观察与权限（每条保留，不对模型重复内容做事后合并）：
+
+观察      模型观察原文与结构标注                                           模型申请 → 程序生效 / 原因
+
+V001    GOOD MORNING LIVE                                     allow → context_required
+        释义：节目字样 GOOD MORNING LIVE                             material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 text_symbol；属性 shape；归属 background；                模型申请理由：The text 'GOOD MORNING LIVE' is visible
+        可见性 clear；时期范围 capture_only                           and can be associated with the subject
+
+V002    NEC                                                   allow → context_required
+        释义：模型读为 NEC，待核对                                       material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 text_symbol；属性 shape；归属 background；                模型申请理由：The text 'NEC' is visible and can be
+        可见性 clear；时期范围 capture_only                           associated with the subject
+
+V003    PANASONIC                                             allow → context_required
+        释义：PANASONIC 字样                                       material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 text_symbol；属性 shape；归属 background；                模型申请理由：The text 'PANASONIC' is visible and can be
+        可见性 clear；时期范围 capture_only                           associated with the subject
+
+V004    Good Morning Live                                     allow → context_required
+        释义：节目字样 Good Morning Live                             material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 text_symbol；属性 shape；归属 background；                模型申请理由：The text 'Good Morning Live' is visible and
+        可见性 clear；时期范围 capture_only                           can be associated with the subject
+
+V005    Good Morning Live                                     allow → context_required
+        释义：节目字样 Good Morning Live                             material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 text_symbol；属性 shape；归属 background；                模型申请理由：The text 'Good Morning Live' is visible and
+        可见性 clear；时期范围 capture_only                           can be associated with the subject
+
+V006    Good Morning Live                                     allow → context_required
+        释义：节目字样 Good Morning Live                             material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 text_symbol；属性 shape；归属 background；                模型申请理由：The text 'Good Morning Live' is visible and
+        可见性 clear；时期范围 capture_only                           can be associated with the subject
+
+
+
+
+                                                                                                                        第 11 页
+MMKGC｜图片素材审核分析｜2026-12-15
+
+观察      模型观察原文与结构标注                                   模型申请 → 程序生效 / 原因
+
+V007    Good Morning Live                             allow → context_required
+        释义：节目字样 Good Morning Live                     material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 text_symbol；属性 shape；归属 background；        模型申请理由：The text 'Good Morning Live' is visible and
+        可见性 clear；时期范围 capture_only                   can be associated with the subject
+
+V008    Good Morning Live                             allow → context_required
+        释义：节目字样 Good Morning Live                     material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 text_symbol；属性 shape；归属 background；        模型申请理由：The text 'Good Morning Live' is visible and
+        可见性 clear；时期范围 capture_only                   can be associated with the subject
+
+
+
+模型列出的限制（原话，未经本报告认定为正确）：
+
+    The image is a still photograph and cannot establish the presence of accompaniment or real-world hues
+    The image is a still photograph and cannot establish the presence of real-world sounds or unseen
+     instruments
+    The image is a still photograph and cannot establish the presence of real-world ownership or
+     organizations
+    The image is a still photograph and cannot establish the presence of real-world dates or locations
+    The image is a still photograph and cannot establish the presence of real-world identities or aliases
+
+分析备注与建议核对点（不是新的使用授权）：
+
+    Presenter-GB 在来源里是职业类别。模型给出 occupation/individual，程序利用 media profession 和
+     position 两条 P31 约束将来源结论降为待确认。
+    图片是主持人与军官访谈，不能把某个人的外貌定义为职业的外貌。更合适的研究方向是明确角色归属的
+     职业活动示例，当前程序并未批准该用途。
+    8 条观察几乎只抄屏幕/器材文字，Good Morning Live 反复出现；缺少谁采访谁、人物位置、服装和动作
+     等有效观察。背景可见 NECN，模型的 NEC 有漏字嫌疑；PANASONIC 也需对照原图核对，不能当作已
+     确认 OCR。
+    limitations 中出现“伴奏、声音、未见乐器”等与本图关系弱的套话，说明结构合法并不保证内容相关。
+    模型给出时间兼容，但没有目标侧时间引用，程序改为 unknown。素材的 2007 年拍摄时间不能单独解决
+     职业活动的目标语境。
+
+
+
+
+                                                                                                      第 12 页
+MMKGC｜图片素材审核分析｜2026-12-15
+
+
+5.3 A cappella
+
+
+
+
+图 3：模型实际输入预览；源文件：File:Roskilde Cathedrals Boys Choir.jpg
+
+检查项                        记录
+
+实体与文件                      /m/0z9c → Q185298
+                           File:Roskilde Cathedrals Boys Choir.jpg
+来源类型/范围                    work / individual；程序：待确认
+
+来源引用                       本地 S002、S003、S004；Wikidata S012、S022；类型 S071、S072
+
+盲观察总览                      媒介 photograph；主体 choir；类别 person；数量 multiple；可见性 clear；面部 clear
+
+颜色                         模型 color；程序像素判定 color
+
+主体绑定建议                     exact_target / explicit_caption；主体证据 S078
+
+时间建议 → 生效                  unknown → unknown；素材引用 S079；目标引用 无
+
+用途建议 → 生效                  identity_material → uncertain
+
+有效权限                       allowed_details=[]；auto_use_allowed=false；appearance_reference_approved=false
+
+
+
+来源阶段模型理由（原话）：
+
+The local and Wikidata evidence both describe A cappella as a music genre and a musical form, with descriptive text
+matching the genre and form definitions.
+
+来源中的全部 P31 类型证据：S071 {"label": "music genre", "qid": "Q188451"}；S072 {"label": "musical form",
+"qid": "Q862597"}
+
+来源描述示例                     已引用内容（较长则节选）
+
+S002 / local_description   A cappella music is specifically group, or solo, singing without instrumental sound, or a piece
+                           intended to be performed in this way.
+S012 /                     estil de música vocal sense acompanyament musical
+wikidata_description
+
+
+
+
+                                                                                                                         第 13 页
+MMKGC｜图片素材审核分析｜2026-12-15
+
+用途阶段模型理由（原话）：
+
+The image depicts a choir in Roskilde Cathedral, which is consistent with the definition of A cappella music as group or
+solo singing without instrumental sound. The evidence provided does not establish the exact time or location, but the
+visual content is consistent with the concept of A cappella music as described in the local and Wikidata evidence. The
+choir director's presence suggests a live,
+
+主体/时间证据                             保存内容
+
+S078 / asset_metadata /             Roskilde Cathedrals Boys Choir
+ObjectName
+名称锚点=false
+模型主体引用
+S079 / asset_metadata /             20 February 2004 (according to Exif data)
+DateTimeOriginal
+名称锚点=false
+模型素材时间引用
+
+
+
+程序最终原因：source_type_conflict:S071：P31 类型约束与模型实体类型/范围冲突；
+source_type_conflict:S072：P31 类型约束与模型实体类型/范围冲突；source_semantics_not_passed：来源
+的实体类型/范围未通过程序约束
+
+全部逐条观察与权限（每条保留，不对模型重复内容做事后合并）：
+
+观察      模型观察原文与结构标注                                          模型申请 → 程序生效 / 原因
+
+V001    choir members                                        allow → context_required
+        释义：合唱团成员                                             material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 subject_appearance；属性 shape；归属                    模型申请理由：Visible choir members
+        main_subject；可见性 clear；时期范围
+        capture_only
+V002    maroon shirts                                        allow → context_required
+        释义：栗红色衬衫                                             material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 clothing_accessory；属性 color；归属                    模型申请理由：Maroon shirts
+        main_subject；可见性 clear；时期范围
+        capture_only
+V003    black pants                                          allow → context_required
+        释义：黑色裤子                                              material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 clothing_accessory；属性 color；归属                    模型申请理由：Black pants
+        main_subject；可见性 clear；时期范围
+        capture_only
+V004    blue music sheets                                    allow → context_required
+        释义：蓝色乐谱                                              material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 clothing_accessory；属性 color；归属                    模型申请理由：Blue music sheets
+        main_subject；可见性 clear；时期范围
+        capture_only
+V005    white flowers                                        allow → context_required
+        释义：白花                                                material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 text_symbol；属性 color；归属 background；               模型申请理由：White flowers
+        可见性 clear；时期范围 capture_only
+V006    architectural columns                                allow → context_required
+        释义：建筑立柱                                              material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 background；属性 shape；归属 background；                模型申请理由：Architectural columns
+        可见性 clear；时期范围 capture_only
+
+
+
+
+                                                                                                                  第 14 页
+MMKGC｜图片素材审核分析｜2026-12-15
+
+观察      模型观察原文与结构标注                             模型申请 → 程序生效 / 原因
+
+V007    church interior                         allow → context_required
+        释义：教堂内部                                 material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 background；属性 shape；归属 background；   模型申请理由：Church interior
+        可见性 clear；时期范围 capture_only
+V008    choir director                          allow → forbid
+        释义：合唱指挥                                 detail_not_clearly_on_target：细节不清楚或归属其他/未知主
+        分类 other_subject；属性 shape；归属            体，禁止向目标迁移
+        other_subject；可见性 clear；时期范围            模型申请理由：Choir director
+        capture_only
+
+
+
+模型列出的限制（原话，未经本报告认定为正确）：
+
+    no accompaniment
+    unknown location
+    unknown time
+    unknown event
+
+分析备注与建议核对点（不是新的使用授权）：
+
+    目标是无伴奏歌唱这一音乐形式/概念，模型却给 work/individual。music genre 与 musical form 的 P31 约
+     束拦住了该实例化错误。
+    合唱照片能支持“多人歌唱场景”的待核对描述，静态照片不能证明没有伴奏。模型 limitations 的 no
+     accompaniment 不是可靠的图像结论。
+    白花被标为 text_symbol，蓝色乐谱被放入 clothing_accessory；字段类别与实际对象不一致，会削弱后续
+     规则的精度。
+    指挥被模型归为 other_subject，且仍申请 allow；程序将这一条改为 forbid。这是本批次唯一由程序新增
+     的禁止项，并不等于人工确认指挥在所有场景中都应被排除。
+    若后续要作为概念示例，需要额外依据确认演出性质，并把服装、教堂、花和乐谱留在场景层，不能写成
+     A cappella 的固有外观。
+
+
+
+
+                                                                                       第 15 页
+MMKGC｜图片素材审核分析｜2026-12-15
+
+
+5.4 Carbohydrate
+
+
+
+
+图 4：模型实际输入预览；源文件：File:Carbohydrates.jpeg
+
+检查项                        记录
+
+实体与文件                      /m/01sh2 → Q11358
+                           File:Carbohydrates.jpeg
+来源类型/范围                    object_class / class；程序：来源语义通过
+
+来源引用                       本地 S002、S003、S004；Wikidata S014、S016；类型 S030
+
+盲观察总览                      媒介 diagram；主体 Carbohydrates；类别 text；数量 one；可见性 clear；面部 not_visible
+
+颜色                         模型 monochrome；程序像素判定 color
+
+主体绑定建议                     exact_target / explicit_caption；主体证据 S051
+
+时间建议 → 生效                  unknown → unknown；素材引用 S052；目标引用 无
+
+用途建议 → 生效                  identity_material → uncertain
+
+有效权限                       allowed_details=[]；auto_use_allowed=false；appearance_reference_approved=false
+
+
+
+来源阶段模型理由（原话）：
+
+The local and Wikidata evidence both describe carbohydrates as organic compounds consisting of carbon, hydrogen,
+and oxygen atoms, with a hydrogen:oxygen atom ratio of 2:1, and are classified as a structural class of chemical entities
+and a nutrient group.
+
+来源中的全部 P31 类型证据：S029 {"label": "structural class of chemical entities", "qid": "Q47154513"}；
+S030 {"label": "nutrient group", "qid": "Q136908428"}
+
+来源描述示例                     已引用内容（较长则节选）
+
+S002 / local_description   A carbohydrate is a large biological molecule, or macromolecule, consisting of carbon, hydrogen,
+                           and oxygen atoms, usually with a hydrogen:oxygen atom ratio of 2:1; in other words, with the
+                           empirical formula Cmn.
+S014 /                     organic compound that consists only of carbon, hydrogen, and oxygen
+wikidata_description
+
+
+
+
+                                                                                                                      第 16 页
+MMKGC｜图片素材审核分析｜2026-12-15
+
+用途阶段模型理由（原话）：
+
+The image is a diagram of carbohydrates, which is a structural class of chemical entities and a nutrient group, as
+described in the local and Wikidata evidence.
+
+主体/时间证据                             保存内容
+
+S051 / asset_metadata /             Carbohydrates
+ObjectName
+名称锚点=true
+模型主体引用
+S052 / asset_metadata /             6 July 2008 (upload date)
+DateTimeOriginal
+名称锚点=false
+模型素材时间引用
+
+
+
+程序最终原因：identity_material_requires_symbolic_media：模型申请了身份/标识用途，但图片不是标志或
+海报
+
+全部逐条观察与权限（每条保留，不对模型重复内容做事后合并）：
+
+观察      模型观察原文与结构标注                                             模型申请 → 程序生效 / 原因
+
+V001    Carbohydrates                                           allow → context_required
+        释义：碳水化合物                                                material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 subject_appearance；属性 shape；归属                       模型申请理由：The text 'Carbohydrates' is visible and
+        main_subject；可见性 clear；时期范围                             matches the subject caption.
+        capture_only
+V002    e.g.: Sucrose, Maltose                                  allow → context_required
+        释义：模型转写：例如蔗糖、麦芽糖                                        material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 text_symbol；属性 text；归属 main_subject；                 模型申请理由：The text 'e.g.: Sucrose, Maltose' is visible
+        可见性 clear；时期范围 capture_only                             and provides examples of disaccharides.
+
+V003    Disaccharides                                           allow → context_required
+        释义：二糖                                                   material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 text_symbol；属性 text；归属 main_subject；                 模型申请理由：The text 'Disaccharides' is visible and
+        可见性 clear；时期范围 capture_only                             provides a category for the examples.
+
+V004    e.g.: Starch, Glycogen, Cellulose                       allow → context_required
+        释义：模型转写：例如淀粉、糖原、纤维素                                     material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 text_symbol；属性 text；归属 main_subject；                 模型申请理由：The text 'e.g.: Starch, Glycogen, Cellulose' is
+        可见性 clear；时期范围 capture_only                             visible and provides examples of polysaccharides.
+
+V005    e.g.: Trioses                                           allow → context_required
+        释义：模型转写：例如丙糖                                            material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 text_symbol；属性 text；归属 main_subject；                 模型申请理由：The text 'e.g.: Trioses' is visible and provides
+        可见性 clear；时期范围 capture_only                             a category for the examples.
+
+V006    e.g.: Pentoses                                          allow → context_required
+        释义：模型转写：例如戊糖                                            material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 text_symbol；属性 text；归属 main_subject；                 模型申请理由：The text 'e.g.: Pentoses' is visible and
+        可见性 clear；时期范围 capture_only                             provides a category for the examples.
+
+V007    e.g.: Monosaccharides                                   allow → context_required
+        释义：模型转写：例如单糖                                            material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 text_symbol；属性 text；归属 main_subject；                 模型申请理由：The text 'e.g.: Monosaccharides' is visible
+        可见性 clear；时期范围 capture_only                             and provides a category for the examples.
+
+
+
+
+                                                                                                                     第 17 页
+MMKGC｜图片素材审核分析｜2026-12-15
+
+观察      模型观察原文与结构标注                                      模型申请 → 程序生效 / 原因
+
+V008    e.g.: Hexoses                                    allow → context_required
+        释义：模型转写：例如己糖                                     material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 text_symbol；属性 text；归属 main_subject；          模型申请理由：The text 'e.g.: Hexoses' is visible and
+        可见性 clear；时期范围 capture_only                      provides a category for the examples.
+
+
+
+模型列出的限制（原话，未经本报告认定为正确）：
+
+    The image is a diagram and not a photograph or illustration
+    The main subject is carbohydrates and not a person or animal
+    The background is not visible and cannot be described
+    There are no other subjects visible in the image
+    The lighting and composition are not applicable as it is a diagram
+    The text is not a symbol but rather a description of carbohydrates
+    The color mode is monochrome and not color
+    The face visibility is not applicable as there are no faces in the image
+
+分析备注与建议核对点（不是新的使用授权）：
+
+    来源的 object_class/class 合理；图片是碳水化合物分类图解。它既不是某个具体物体的实拍，也不属于
+     当前 identity_material 所需的标志/海报。
+    模型仍申请 identity_material，程序将其降为待确认。可讨论单列“知识图解/教学示意”用途，但当前没
+     有这样批准。
+    图中单词及层级、连线应分别核对。模型提取的一串文字不能直接变成化学知识或图谱边；若擅自添加
+     e.g. 等关系前缀，还可能改变原图层级含义。
+    时间证据 DateTimeOriginal 的正文明确是 6 July 2008 (upload date)。当前资格判断只看字段名和年份，
+     仍把它列为素材时间候选，不能据此称为内容创作/拍摄时间。
+    模型说 monochrome，程序像素结果是 color。当前校验不是双向判定，程序并未因此生成冲突原因。应
+     按图解自身的颜色用途处理，而非推断真实物体颜色。
+
+
+
+
+                                                                                                          第 18 页
+MMKGC｜图片素材审核分析｜2026-12-15
+
+
+5.5 Brixton
+
+
+
+
+图 5：模型实际输入预览；源文件：File:Brixton high street.jpg
+
+检查项                        记录
+
+实体与文件                      /m/0n90z → Q146690
+                           File:Brixton high street.jpg
+来源类型/范围                    place / individual；程序：来源语义通过
+
+来源引用                       本地 S002、S003、S004；Wikidata S017、S020、S022；类型 S064
+
+盲观察总览                      媒介 photograph；主体 street scene；类别 scene；数量 multiple；可见性 clear；面部 not_visible
+
+颜色                         模型 color；程序像素判定 color
+
+主体绑定建议                     exact_target / explicit_caption；主体证据 S070、S071
+
+时间建议 → 生效                  unknown → unknown；素材引用 S072；目标引用 无
+
+用途建议 → 生效                  identity_material → uncertain
+
+有效权限                       allowed_details=[]；auto_use_allowed=false；appearance_reference_approved=false
+
+
+
+来源阶段模型理由（原话）：
+
+The local and Wikidata evidence both describe Brixton as a district in South London, England, with a mix of residential,
+retail, and cultural activities, and a multiethnic community.
+
+来源中的全部 P31 类型证据：S064 {"label": "area of London", "qid": "Q2755753"}
+
+来源描述示例                     已引用内容（较长则节选）
+
+S002 / local_description   Brixton is a district of South West London within the London Borough of Lambeth.
+S017 /                     Ardal faestrefol yn Ne London, Lloegr
+wikidata_description
+
+
+
+用途阶段模型理由（原话）：
+
+The local and Wikidata evidence both describe Brixton as a district in South London, England, with a mix of residential,
+retail, and cultural activities, and a multiethnic community. The asset evidence shows a street scene in Brixton, with
+
+
+
+                                                                                                                  第 19 页
+MMKGC｜图片素材审核分析｜2026-12-15
+visible colors and text symbols relevant to the subject. The asset time evidence is compatible with the target time
+evidence, and the detail permissions are all
+
+主体/时间证据                             保存内容
+
+S069 / asset_statement /            {"property": "P18", "statement": {"id": "Q146690$c9888ce1-40a6-3417-d68e-
+已采集的带时限媒体声明                         90b695942d93", "mainsnak": {"datatype": "commonsMedia", "datavalue": {"type":
+                                    "string", "value": "Brixton high street.jpg"}, "hash":
+                                    "32c0aa345acd851f1885b6aa1e26e095e8b784a9", "property": "P18", "snaktype":
+                                    "value"}, "qualifiers": {"P2096": [{"datatype": "monolingualtext", "datavalue": {"type":
+                                    "monolingualtext", "value": {"language": "fr", "text": "Rue de Brixton (2010)"}}, "hash":
+                                    "2f621ddcb5bd29ace8f9f1ecae652251fda6e765", "property": "P2096", "snaktype":
+                                    "value"}], "P585": [{"datatype": "time", "datavalue": {"type": "time", "value": {"after": 0,
+                                    "before": 0, "calendarmodel": "http://www.wikidata.org/entity/Q1985727", "precision": 9,
+                                    "time": "+2009-00-00T00:00:00Z", "timezone": 0}}, "hash":
+                                    "e4ce1ad4d6c6d0289a402c42bf392b7c735cbc30", "property": "P585", "snaktype":
+                                    "value"}]}, "qualifiers-order": ["P2096", "P585"], "rank": "normal", "type": "statement"}}
+S070 / asset_metadata /             A view of Brixton Road looking north; Brixton tube station to the right, and the high rail
+ImageDescription                    bridge of the South London Line above the street.
+名称锚点=true
+模型主体引用
+S071 / asset_metadata /             Brixton high street
+ObjectName
+名称锚点=true
+模型主体引用
+S072 / asset_metadata /             2009-05-29
+DateTimeOriginal
+名称锚点=false
+模型素材时间引用
+
+
+
+程序最终原因：identity_material_requires_symbolic_media：模型申请了身份/标识用途，但图片不是标志或
+海报
+
+全部逐条观察与权限（每条保留，不对模型重复内容做事后合并）：
+
+观察      模型观察原文与结构标注                                             模型申请 → 程序生效 / 原因
+
+V001    underground                                             allow → context_required
+        释义：地铁字样                                                 material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 text_symbol；属性 text；归属 background；可                  模型申请理由：Underground text is visible and relevant to
+        见性 clear；时期范围 capture_only                              the subject
+
+V002    bus                                                     allow → context_required
+        释义：公交相关字样/读数                                            material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 text_symbol；属性 text；归属 background；可                  模型申请理由：Bus text is visible and relevant to the subject
+        见性 clear；时期范围 capture_only
+V003    red                                                     allow → context_required
+        释义：红色，未绑定对象                                             material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 subject_appearance；属性 color；归属                       模型申请理由：Red color is visible and relevant to the
+        main_subject；可见性 clear；时期范围                             subject
+        capture_only
+V004    white                                                   allow → context_required
+        释义：白色，未绑定对象                                             material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 subject_appearance；属性 color；归属                       模型申请理由：White color is visible and relevant to the
+        main_subject；可见性 clear；时期范围                             subject
+        capture_only
+
+
+
+
+                                                                                                                           第 20 页
+MMKGC｜图片素材审核分析｜2026-12-15
+
+观察      模型观察原文与结构标注                         模型申请 → 程序生效 / 原因
+
+V005    black                               allow → context_required
+        释义：黑色                               material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 subject_appearance；属性 color；归属   模型申请理由：Black color is visible and relevant to the
+        main_subject；可见性 clear；时期范围         subject
+        capture_only
+V006    green                               allow → context_required
+        释义：绿色，未绑定对象                         material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 subject_appearance；属性 color；归属   模型申请理由：Green color is visible and relevant to the
+        main_subject；可见性 clear；时期范围         subject
+        capture_only
+V007    yellow                              allow → context_required
+        释义：黄色，未绑定对象                         material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 subject_appearance；属性 color；归属   模型申请理由：Yellow color is visible and relevant to the
+        main_subject；可见性 clear；时期范围         subject
+        capture_only
+V008    blue                                allow → context_required
+        释义：蓝色，未绑定对象                         material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 subject_appearance；属性 color；归属   模型申请理由：Blue color is visible and relevant to the
+        main_subject；可见性 clear；时期范围         subject
+        capture_only
+
+
+
+模型列出的限制（原话，未经本报告认定为正确）：
+
+    unknown time of day
+    unknown location
+    unknown season
+    unknown weather conditions
+    unknown camera angle
+    unknown camera settings
+    unknown camera type
+    unknown camera lens
+
+分析备注与建议核对点（不是新的使用授权）：
+
+    来源是伦敦 Brixton 地区，图片呈现该地区的一处街景。更精确的主体关系应讨论 target_part/场景，而不
+     是默认把街景当地区完整固定外观。
+    6 条颜色只有 red、white、black 等孤立词，没有绑定公交车、招牌、建筑或其他对象。即使颜色真实，
+     也不足以用于可靠的细节迁移。
+    模型理由写到时间兼容，但结构化 temporal_status 是 unknown，且没有目标时间引用。解释文字与枚举
+     不一致；最终报告应以程序生效字段为准。
+    地铁文字、车辆、行人、天气和店铺具有时间与局部语境，不能因文件属于 Brixton 就自动认为当前任务
+     必须出现这些内容。
+    本例从基线外观参考变为待确认，直接触发项仍是模型误申请身份/标识用途；不能只把结果解释成地点照
+     片本身不合格。
+
+
+
+
+                                                                                                第 21 页
+MMKGC｜图片素材审核分析｜2026-12-15
+
+
+5.6 Moscow State University
+
+
+
+
+图 6：模型实际输入预览；源文件：File:МГУ, вид с воздуха.jpg
+
+检查项                        记录
+
+实体与文件                      /m/020vx9 → Q13164
+                           File:МГУ, вид с воздуха.jpg
+来源类型/范围                    organization / individual；程序：来源语义通过
+
+来源引用                       本地 S002、S003、S004；Wikidata S010、S024；类型 S024
+
+盲观察总览                      媒介 photograph；主体 Moscow State University；类别 building；数量 one；可见性 clear；面部
+                           not_visible
+颜色                         模型 color；程序像素判定 color
+
+主体绑定建议                     exact_target / explicit_caption；主体证据 S035、S036
+
+时间建议 → 生效                  compatible → compatible；素材引用 S037；目标引用 S032
+
+用途建议 → 生效                  identity_material → uncertain
+
+有效权限                       allowed_details=[]；auto_use_allowed=false；appearance_reference_approved=false
+
+
+
+来源阶段模型理由（原话）：
+
+The local and Wikidata evidence are consistent, with the local description providing historical context and the Wikidata
+labels and descriptions confirming the organization's name and type.
+
+来源中的全部 P31 类型证据：S024 {"label": "public university", "qid": "Q875538"}
+
+来源描述示例                     已引用内容（较长则节选）
+
+S002 / local_description   Lomonosov Moscow State University, previously known as Lomonosov University or MSU, is one
+                           of the oldest and largest universities in Russia.
+S010 /                     public research university in Moscow, Russia
+wikidata_description
+
+
+
+用途阶段模型理由（原话）：
+
+The local and Wikidata evidence are consistent, with the local description providing historical context and the Wikidata
+labels and descriptions confirming the organization's name and type. The image is a photograph of Moscow State
+                                                                                                                   第 22 页
+MMKGC｜图片素材审核分析｜2026-12-15
+University, but it does not provide information about the time of day or the weather conditions at the time the photograph
+was taken. The image does not show any people
+
+主体/时间证据                             保存内容
+
+S032 / wikidata_attribute / P571    {"property": "P571", "value": {"after": 0, "before": 0, "calendarmodel":
+模型目标时间引用                            "http://www.wikidata.org/entity/Q1985786", "precision": 11, "time": "+1755-01-
+                                    12T00:00:00Z", "timezone": 0}, "qualifiers": {}}
+S035 / asset_metadata /             Aerial view of the Moscow State University campus in Ramenki District, Western
+ImageDescription                    Administrative Okrug, Moscow
+名称锚点=true
+模型主体引用
+S036 / asset_metadata /             МГУ, вид с воздуха
+ObjectName
+名称锚点=true
+模型主体引用
+S037 / asset_metadata /             Taken on 31 May 2015, 18:55:07
+DateTimeOriginal
+名称锚点=false
+模型素材时间引用
+
+
+
+程序最终原因：identity_material_requires_symbolic_media：模型申请了身份/标识用途，但图片不是标志或
+海报
+
+全部逐条观察与权限（每条保留，不对模型重复内容做事后合并）：
+
+观察       模型观察原文与结构标注                                          模型申请 → 程序生效 / 原因
+
+V001     Moscow State University                              allow → context_required
+         释义：莫斯科国立大学（名称识别，不是外观细节）                              material_not_admitted：素材整体待确认，细节不能直接放行
+         分类 subject_appearance；属性 text；归属                     模型申请理由：The text 'Moscow State University' is visible
+         main_subject；可见性 clear；时期范围                          and matches the subject caption in the image description
+         capture_only                                         and metadata, indicating it is the main subject of the image
+                                                              and the subject of the photograph is the Moscow State
+                                                              University campus as seen from above
+V002     Moscow State University                              allow → context_required
+         释义：莫斯科国立大学（名称识别，不是外观细节）                              material_not_admitted：素材整体待确认，细节不能直接放行
+         分类 subject_appearance；属性 text；归属                     模型申请理由：The text 'Moscow State University' is visible
+         main_subject；可见性 clear；时期范围                          and matches the subject caption in the image description
+         capture_only                                         and metadata, indicating it is the main subject of the image
+                                                              and the subject of the photograph is the Moscow State
+                                                              University campus as seen from above
+V003     Moscow State University                              allow → context_required
+         释义：莫斯科国立大学（名称识别，不是外观细节）                              material_not_admitted：素材整体待确认，细节不能直接放行
+         分类 subject_appearance；属性 text；归属                     模型申请理由：The text 'Moscow State University' is visible
+         main_subject；可见性 clear；时期范围                          and matches the subject caption in the image description
+         capture_only                                         and metadata, indicating it is the main subject of the image
+                                                              and the subject of the photograph is the Moscow State
+                                                              University campus as seen from above
+V004     Moscow State University                              allow → context_required
+         释义：莫斯科国立大学（名称识别，不是外观细节）                              material_not_admitted：素材整体待确认，细节不能直接放行
+         分类 subject_appearance；属性 text；归属                     模型申请理由：The text 'Moscow State University' is visible
+         main_subject；可见性 clear；时期范围                          and matches the subject caption in the image description
+         capture_only                                         and metadata, indicating it is the main subject of the image
+                                                              and the subject of the photograph is the Moscow State
+                                                              University campus as seen from above
+
+
+
+
+                                                                                                                      第 23 页
+MMKGC｜图片素材审核分析｜2026-12-15
+
+观察      模型观察原文与结构标注                                    模型申请 → 程序生效 / 原因
+
+V005    Moscow State University                        allow → context_required
+        释义：莫斯科国立大学（名称识别，不是外观细节）                        material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 subject_appearance；属性 text；归属               模型申请理由：The text 'Moscow State University' is visible
+        main_subject；可见性 clear；时期范围                    and matches the subject caption in the image description
+        capture_only                                   and metadata, indicating it is the main subject of the image
+                                                       and the subject of the photograph is the Moscow State
+                                                       University campus as seen from above
+V006    Moscow State University                        allow → context_required
+        释义：莫斯科国立大学（名称识别，不是外观细节）                        material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 subject_appearance；属性 text；归属               模型申请理由：The text 'Moscow State University' is visible
+        main_subject；可见性 clear；时期范围                    and matches the subject caption in the image description
+        capture_only                                   and metadata, indicating it is the main subject of the image
+                                                       and the subject of the photograph is the Moscow State
+                                                       University campus as seen from above
+V007    Moscow State University                        allow → context_required
+        释义：莫斯科国立大学（名称识别，不是外观细节）                        material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 subject_appearance；属性 text；归属               模型申请理由：The text 'Moscow State University' is visible
+        main_subject；可见性 clear；时期范围                    and matches the subject caption in the image description
+        capture_only                                   and metadata, indicating it is the main subject of the image
+                                                       and the subject of the photograph is the Moscow State
+                                                       University campus as seen from above
+V008    Moscow State University                        allow → context_required
+        释义：莫斯科国立大学（名称识别，不是外观细节）                        material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 subject_appearance；属性 text；归属               模型申请理由：The text 'Moscow State University' is visible
+        main_subject；可见性 clear；时期范围                    and matches the subject caption in the image description
+        capture_only                                   and metadata, indicating it is the main subject of the image
+                                                       and the subject of the photograph is the Moscow State
+                                                       University campus as seen from above
+
+
+
+模型列出的限制（原话，未经本报告认定为正确）：
+
+    The image is a photograph of Moscow State University, but it does not provide information about the
+     time of day or the weather conditions at the time the photograph was taken. The image does not show
+     any people or vehicles in the foreground or background, and it does not provide information about the
+     surrounding area or the cityscape. The image does not show any details about the interior of the 大学
+    The image does not show any people or vehicles in the foreground or background, and it does not
+     provide information about the surrounding area or the cityscape. The image does not show any details
+     about the interior of the 大学
+
+分析备注与建议核对点（不是新的使用授权）：
+
+    来源实体是大学组织，照片实际呈现主楼和校园。组织、建筑、校区之间的关系应显式区分；建筑并不是
+     组织抽象身份的全部外观。
+    盲观察输出 8 次完全相同的 Moscow State University，并统一标为主体外观/text，没有提供塔楼、尖顶、
+     色彩、环境等可用细节。重复占满预算是明显的有效信息损失。
+    代码中的盲观察请求没有提供目标名称。模型仍命名该大学可能来自自身识别能力或记忆，不能仅凭输出
+     名称断言发生提示词泄露；但名称识别仍不能替代可见外观描述。
+    limitations 存在重复、夹杂中文和尾部不完整表述，并笼统否认周边城市景观信息。应逐句人工核对，不
+     能把 limitations 自动当成可靠限制知识。
+    compatible 引用 2015 年照片时间和 1755 年建校日期，证明不了具体楼宇版本或目标年代。程序因非标
+     识照片却申请身份用途而待确认，时间缺陷没有成为本次首要原因。
+
+
+                                                                                                               第 24 页
+MMKGC｜图片素材审核分析｜2026-12-15
+
+
+5.7 Fox Searchlight Pictures｜片场照片
+
+
+
+
+图 7：模型实际输入预览；源文件：File:Foxstudiosentrance.jpg
+
+检查项                        记录
+
+实体与文件                      /m/025jfl → Q953040
+                           File:Foxstudiosentrance.jpg
+来源类型/范围                    organization / class；程序：来源语义通过
+
+来源引用                       本地 S002、S003、S004；Wikidata S014、S019、S023；类型 S055、S056、S057
+
+盲观察总览                      媒介 photograph；主体 Fox Studios；类别 building；数量 one；可见性 clear；面部 not_visible
+
+颜色                         模型 color；程序像素判定 color
+
+主体绑定建议                     exact_target / explicit_caption；主体证据 S068
+
+时间建议 → 生效                  unknown → unknown；素材引用 S070；目标引用 S065
+
+用途建议 → 生效                  identity_material → uncertain
+
+有效权限                       allowed_details=[]；auto_use_allowed=false；appearance_reference_approved=false
+
+
+
+来源阶段模型理由（原话）：
+
+The local and Wikidata evidence both identify Fox Searchlight Pictures as a film production company and film studio, with
+consistent descriptions and labels in multiple languages.
+
+来源中的全部 P31 类型证据：S055 {"label": "film production company", "qid": "Q1762059"}；S056 {"label":
+"film studio", "qid": "Q375336"}；S057 {"label": "television production company", "qid": "Q10689397"}；S058
+{"label": "subsidiary company", "qid": "Q658255"}
+
+来源描述示例                     已引用内容（较长则节选）
+
+S002 / local_description   Fox Searchlight Pictures, established in 1994, is an American film distribution company within the
+                           Fox Entertainment Group, a sister company of the larger Fox studio 20th Century Fox.
+S014 /                     амэрыканская кінакампанія
+wikidata_description
+
+
+
+
+                                                                                                                        第 25 页
+MMKGC｜图片素材审核分析｜2026-12-15
+
+用途阶段模型理由（原话）：
+
+The local and Wikidata evidence both identify Fox Searchlight Pictures as a film production company and film studio, with
+consistent descriptions and labels in multiple languages. The image is a photograph of Fox Studios, a building with palm
+trees and a stop sign in the foreground. The text 'FOX STUDIOS' is visible on the building. The image is in color and the
+visibility is clear. The face
+
+主体/时间证据                            保存内容
+
+S065 / wikidata_attribute / P571   {"property": "P571", "value": {"after": 0, "before": 0, "calendarmodel":
+模型目标时间引用                           "http://www.wikidata.org/entity/Q1985727", "precision": 11, "time": "+1994-04-
+                                   20T00:00:00Z", "timezone": 0}, "qualifiers": {}}
+S068 / asset_metadata /            Entrance to the studio lot of Fox Broadcasting Compny in Century City, California as
+ImageDescription                   seen by passing traffic on Pico Boulevard. The black wall in front of the entrance gate is
+名称锚点=false                         a retaining wall. Traffic entering or leaving the studio goes through a very sharp S-curve
+                                   on top of the retaining wall to transition through the difference in grade between the
+模型主体引用
+                                   studio lot itself and Pico Boulevard in front.
+S070 / asset_metadata /            2014-08-31 15:48:12
+DateTimeOriginal
+名称锚点=false
+模型素材时间引用
+
+
+
+程序最终原因：exact_subject_not_grounded：明确目标的结论缺少命中目标名称的文件说明证据
+
+全部逐条观察与权限（每条保留，不对模型重复内容做事后合并）：
+
+观察       模型观察原文与结构标注                                          模型申请 → 程序生效 / 原因
+
+V001     FOX STUDIOS                                          allow → context_required
+         释义：FOX STUDIOS 字样                                    material_not_admitted：素材整体待确认，细节不能直接放行
+         分类 text_symbol；属性 shape；归属                           模型申请理由：The text 'FOX STUDIOS' is visible on the
+         main_subject；可见性 clear；时期范围                          building, indicating the subject is Fox Studios, a film studio
+         capture_only                                         and distribution company. The text is clear and legible,
+                                                              allowing for identification of the subject as Fox Studios. The
+                                                              text is not a face, so face recognition is not necessary. The
+                                                              text is not a logo or poster, so the permission is not for
+                                                              identity_material. The text is not a scene_example, so
+V002     MOTOR GATE 1                                         allow → context_required
+         释义：MOTOR GATE 1 字样                                   material_not_admitted：素材整体待确认，细节不能直接放行
+         分类 text_symbol；属性 shape；归属                           模型申请理由：The text 'MOTOR GATE 1' is visible on the
+         main_subject；可见性 clear；时期范围                          building, indicating the subject is Fox Studios, a film studio
+         capture_only                                         and distribution company. The text is clear and legible,
+                                                              allowing for identification of the subject as Fox Studios. The
+                                                              text is not a face, so face recognition is not necessary. The
+                                                              text is not a logo or poster, so the permission is not for
+                                                              identity_material. The text is not a scene_example, so
+V003     STOP                                                 allow → context_required
+         释义：STOP 字样                                           material_not_admitted：素材整体待确认，细节不能直接放行
+         分类 text_symbol；属性 shape；归属                           模型申请理由：The text 'STOP' is visible on the building,
+         main_subject；可见性 clear；时期范围                          indicating the subject is Fox Studios, a film studio and
+         capture_only                                         distribution company. The text is clear and legible, allowing
+                                                              for identification of the subject as Fox Studios. The text is not
+                                                              a face, so face recognition is not necessary. The text is not a
+                                                              logo or poster, so the permission is not for identity_material.
+                                                              The text is not a scene_example, so
+
+
+
+
+                                                                                                                         第 26 页
+MMKGC｜图片素材审核分析｜2026-12-15
+
+观察      模型观察原文与结构标注                                     模型申请 → 程序生效 / 原因
+
+V004    STOP                                            allow → context_required
+        释义：STOP 字样                                      material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 text_symbol；属性 shape；归属                      模型申请理由：The text 'STOP' is visible on the building,
+        main_subject；可见性 clear；时期范围                     indicating the subject is Fox Studios, a film studio and
+        capture_only                                    distribution company. The text is clear and legible, allowing
+                                                        for identification of the subject as Fox Studios. The text is not
+                                                        a face, so face recognition is not necessary. The text is not a
+                                                        logo or poster, so the permission is not for identity_material.
+                                                        The text is not a scene_example, so
+V005    STOP                                            allow → context_required
+        释义：STOP 字样                                      material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 text_symbol；属性 shape；归属                      模型申请理由：The text 'STOP' is visible on the building,
+        main_subject；可见性 clear；时期范围                     indicating the subject is Fox Studios, a film studio and
+        capture_only                                    distribution company. The text is clear and legible, allowing
+                                                        for identification of the subject as Fox Studios. The text is not
+                                                        a face, so face recognition is not necessary. The text is not a
+                                                        logo or poster, so the permission is not for identity_material.
+                                                        The text is not a scene_example, so
+V006    STOP                                            allow → context_required
+        释义：STOP 字样                                      material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 text_symbol；属性 shape；归属                      模型申请理由：The text 'STOP' is visible on the building,
+        main_subject；可见性 clear；时期范围                     indicating the subject is Fox Studios, a film studio and
+        capture_only                                    distribution company. The text is clear and legible, allowing
+                                                        for identification of the subject as Fox Studios. The text is not
+                                                        a face, so face recognition is not necessary. The text is not a
+                                                        logo or poster, so the permission is not for identity_material.
+                                                        The text is not a scene_example, so
+V007    STOP                                            allow → context_required
+        释义：STOP 字样                                      material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 text_symbol；属性 shape；归属                      模型申请理由：The text 'STOP' is visible on the building,
+        main_subject；可见性 clear；时期范围                     indicating the subject is Fox Studios, a film studio and
+        capture_only                                    distribution company. The text is clear and legible, allowing
+                                                        for identification of the subject as Fox Studios. The text is not
+                                                        a face, so face recognition is not necessary. The text is not a
+                                                        logo or poster, so the permission is not for identity_material.
+                                                        The text is not a scene_example, so
+V008    STOP                                            allow → context_required
+        释义：STOP 字样                                      material_not_admitted：素材整体待确认，细节不能直接放行
+        分类 text_symbol；属性 shape；归属                      模型申请理由：The text 'STOP' is visible on the building,
+        main_subject；可见性 clear；时期范围                     indicating the subject is Fox Studios, a film studio and
+        capture_only                                    distribution company. The text is clear and legible, allowing
+                                                        for identification of the subject as Fox Studios. The text is not
+                                                        a face, so face recognition is not necessary. The text is not a
+                                                        logo or poster, so the permission is not for identity_material.
+                                                        The text is not a scene_example, so
+
+
+
+模型列出的限制（原话，未经本报告认定为正确）：
+
+    The image is a photograph of Fox Studios, a building with palm trees and a stop sign in the foreground.
+     The text 'FOX STUDIOS' is visible on the building. The image is in color and the visibility is clear. The
+     face visibility is not applicable as there are no faces in the image. The lighting and composition are
+     typical of a daytime photograph of a building. The image does not provide information 关于
+
+分析备注与建议核对点（不是新的使用授权）：
+
+    来源把 Fox Searchlight Pictures 识别为 organization/class 且仍通过，显示当前 P31 约束覆盖有限，尚未
+     覆盖这些公司类型的实例/类别范围。
+
+                                                                                                                   第 27 页
+MMKGC｜图片素材审核分析｜2026-12-15
+
+   文件说明明确写 Fox Broadcasting Compny，目标却是 Fox Searchlight Pictures；FOX STUDIOS 字样不
+    够证明它就是目标公司。现有证据也不足以在报告中断言两者完全无关。
+   模型给 exact_target/explicit_caption，但选中的说明没有目标名称锚点，程序以
+    exact_subject_not_grounded 拦住。由于采用顺序返回，后面的照片/标识用途问题不一定继续列出。
+   观察是 FOX STUDIOS、MOTOR GATE 1 和反复出现的 STOP，文字却都标 attribute=shape。缺少建筑
+    形态、道路和环境信息，文字类别的后续限制也可能被错标影响。
+   优先补查的是片场与目标公司的准确关系和目标年代，而不是放宽名称规则。若确认是关联地点，应记录
+    为关联场景，不能替代公司本身。
+
+
+
+
+                                                                            第 28 页
+MMKGC｜图片素材审核分析｜2026-12-15
+
+
+5.8 Fox Searchlight Pictures｜标志
+
+
+
+
+图 8：模型实际输入预览；源文件：File:Searchlight Pictures logo wordmark 3.svg
+
+检查项                         记录
+
+实体与文件                       /m/025jfl → Q953040
+                            File:Searchlight Pictures logo wordmark 3.svg
+来源类型/范围                     organization / class；程序：来源语义通过
+
+来源引用                        本地 S002、S003、S004；Wikidata S014、S019、S023；类型 S055、S056、S057
+
+盲观察总览                       媒介 logo；主体 Searchlight Pictures；类别 text；数量 one；可见性 clear；面部 not_applicable
+
+颜色                          模型 monochrome；程序像素判定 monochrome
+
+主体绑定建议                      exact_target / explicit_caption；主体证据 S068、S069
+
+时间建议 → 生效                   unknown → unknown；素材引用 S070；目标引用 S065
+
+用途建议 → 生效                   identity_material → identity_material
+
+有效权限                        allowed_details=[]；auto_use_allowed=false；appearance_reference_approved=false
+
+
+
+来源阶段模型理由（原话）：
+
+The local and Wikidata evidence both identify Fox Searchlight Pictures as a film production company and film studio, with
+consistent descriptions and labels in multiple languages.
+
+来源中的全部 P31 类型证据：S055 {"label": "film production company", "qid": "Q1762059"}；S056 {"label":
+"film studio", "qid": "Q375336"}；S057 {"label": "television production company", "qid": "Q10689397"}；S058
+{"label": "subsidiary company", "qid": "Q658255"}
+
+来源描述示例                      已引用内容（较长则节选）
+
+S002 / local_description    Fox Searchlight Pictures, established in 1994, is an American film distribution company within the
+                            Fox Entertainment Group, a sister company of the larger Fox studio 20th Century Fox.
+S014 /                      амэрыканская кінакампанія
+wikidata_description
+
+
+
+用途阶段模型理由（原话）：
+
+The local and Wikidata evidence both identify Fox Searchlight Pictures as a film production company and film studio, with
+consistent descriptions and labels in multiple languages. The visual observation of the logo matches the target caption
+'Searchlight Pictures' and is used since 2023, indicating it is related to the subject Fox Searchlight Pictures. The asset
+time evidence is from 2023, which,
+
+主体/时间证据                              保存内容
+
+S065 / wikidata_attribute / P571     {"property": "P571", "value": {"after": 0, "before": 0, "calendarmodel":
+模型目标时间引用                             "http://www.wikidata.org/entity/Q1985727", "precision": 11, "time": "+1994-04-
+                                     20T00:00:00Z", "timezone": 0}, "qualifiers": {}}
+
+
+
+                                                                                                                         第 29 页
+MMKGC｜图片素材审核分析｜2026-12-15
+
+主体/时间证据                       保存内容
+
+S067 / asset_statement /      {"property": "P154", "statement": {"id": "Q953040$4a50ecae-4b19-a1c6-f069-
+已采集的带时限媒体声明                   6a12e5c261a2", "mainsnak": {"datatype": "commonsMedia", "datavalue": {"type":
+                              "string", "value": "Searchlight Pictures logo wordmark 3.svg"}, "hash":
+                              "bbe04ca1f396822fe49f85af115abd00b84c4033", "property": "P154", "snaktype":
+                              "value"}, "qualifiers": {"P580": [{"datatype": "time", "datavalue": {"type": "time", "value":
+                              {"after": 0, "before": 0, "calendarmodel": "http://www.wikidata.org/entity/Q1985727",
+                              "precision": 9, "time": "+2023-00-00T00:00:00Z", "timezone": 0}}, "hash":
+                              "e18d3ba7a83b3a85bc3146e03813224f03817c66", "property": "P580", "snaktype":
+                              "value"}]}, "qualifiers-order": ["P580"], "rank": "preferred", "type": "statement"}}
+S068 / asset_metadata /       Logo used since 2023.
+ImageDescription
+名称锚点=false
+模型主体引用
+S069 / asset_metadata /       Searchlight Pictures logo wordmark 3
+ObjectName
+名称锚点=true
+模型主体引用
+S070 / asset_metadata /       2023
+DateTimeOriginal
+名称锚点=false
+模型素材时间引用
+
+
+
+程序最终原因：无额外素材级原因；不代表细节已放行。
+
+全部逐条观察与权限（每条保留，不对模型重复内容做事后合并）：
+
+观察      模型观察原文与结构标注                                       模型申请 → 程序生效 / 原因
+
+V001    SEARCHLIGHT                                       allow → context_required
+        释义：SEARCHLIGHT 字样                                 detail_period_requires_context：时期未知/不兼容或观察时期
+        分类 subject_appearance；属性 shape；归属                 未知，须结合任务确认
+        main_subject；可见性 clear；时期范围                       模型申请理由：The text 'SEARCHLIGHT' is visible and
+        capture_only                                      matches the target caption 'Searchlight Pictures'.
+V002    PICTURES                                          allow → context_required
+        释义：PICTURES 字样                                    detail_period_requires_context：时期未知/不兼容或观察时期
+        分类 subject_appearance；属性 shape；归属                 未知，须结合任务确认
+        main_subject；可见性 clear；时期范围                       模型申请理由：The text 'PICTURES' is visible and matches
+        capture_only                                      the target caption 'Searchlight Pictures'.
+V003    black                                             forbid → forbid
+        释义：黑色                                             detail_period_requires_context：时期未知/不兼容或观察时期
+        分类 subject_appearance；属性 color；归属                 未知，须结合任务确认
+        background；可见性 clear；时期范围 capture_only            模型申请理由：The color 'black' is not relevant to the target
+                                                          caption 'Searchlight Pictures'.
+
+
+
+模型列出的限制（原话，未经本报告认定为正确）：
+
+    unknown background details
+    unknown context
+    unknown purpose
+
+分析备注与建议核对点（不是新的使用授权）：
+
+    这是本批次唯一保留 identity_material 的图片，但所有细节仍未放行；身份素材候选不代表可以自动使
+     用，也不代表所有年代可用。
+
+
+                                                                                                                        第 30 页
+MMKGC｜图片素材审核分析｜2026-12-15
+
+   文件说明为 Logo used since 2023.，P154 声明还带 P580=2023 起始限定。目标采用旧名 Fox
+    Searchlight Pictures，必须明确任务时期/品牌版本，不能用公司 1994 年成立日期代替版本匹配。
+   SEARCHLIGHT 和 PICTURES 被标为 subject_appearance/shape，而非 text_symbol。即使未来时间匹
+    配，此类别错标仍会影响身份素材的细节放行。
+   模型把 black 归为 background 并主动申请 forbid，程序保留这个 forbid。它是第二条禁止项，但不是程序
+    新发现的禁止；不能把两条 forbid 都计作程序新增拦截。
+   报告显示的是模型实际输入预览：透明图已合成到白底。black 的归属应核对为字形颜色还是背景；不能
+    把透明背景解释成原图固有白色背景。
+   最合适的下一步是确定这次任务的目标品牌和时间范围，再人工核对文字、字形与颜色；本报告不据此重
+    新授权该图。
+
+
+
+
+                                                                          第 31 页
+MMKGC｜图片素材审核分析｜2026-12-15
+
+
+
+
+6. 这次实测证明了什么、还不能证明什么
+   已经验证：下载文件校验、审核签名、逐条权限覆盖及程序约束能走通；旧有外观/身份结论不会不加检查
+    地沿用。本批次没有自动使用或外观许可。
+   模型层面的缺口可直接观察到：8 张一律申请身份用途；重复文字占据观察预算；多处属性/类别错标；自
+    由理由、限制字段与结构枚举有矛盾或不完整内容。尚不能据此确定是单一提示、模型能力、解码约束还
+    是输入内容造成，需对照实验。
+   程序层面的缺口可从代码与样本交叉确认：类型硬约束覆盖有限；年份存在检查不能保证时间语义；RGB
+    最大值对噪点敏感；短路返回隐藏后续问题；错误用途申请可能造成可用候选被过早搁置。
+   0 条 allow 表示本次权限保守，不代表误放率已达到零，也不代表全部图片没有利用价值。没有人工真值
+    集，不能给出准确率、召回率、漏审率或误杀率。
+   “指挥”由 allow 改 forbid 是一个程序新增拦截；标志的 black 是保留模型 forbid。应分开统计模型主动拒
+    绝与规则新增限制。
+   本次没有评估下游生成效果、实体补全准确率或用户实际使用收益；不能把完成审核直接当作任务质量提
+    升。
+
+
+
+
+                                                                第 32 页
+MMKGC｜图片素材审核分析｜2026-12-15
+
+
+
+
+7. 后续优化建议与可验证的验收点
+优先级   建议                                验收方式
+
+P0    让程序先按媒介、实体范围和主体关系给出候选用途，再让        用本批次回归：消除 8/8 一律 identity_material 的异
+      模型选取；保留不确定状态。普通照片不能申请身份用途，        常；每张改用都需仍满足主体与时期证据，不靠自动
+      概念/职业不进入实体固有外观。                   放宽门槛。
+P0    观察改为原子事实，归一去重；颜色绑定具体对象，文字与        统计重复率、每图有效事实数、对象绑定率、类
+      外观分开，衣物/道具/表情用正确属性；拒绝空泛标签占满       别/属性人工一致率；莫斯科与片场不能再由重复名
+      观察预算。                             称/STOP 充满 8 条。
+P0    时间证据显式区分拍摄、上传、创作、发表、成立、有效起        上传日期不能通过拍摄时间校验；1994 成立不能证
+      止；补采 P570/P576，优先使用媒体声明时限；目标任务必   明 2023 标志适用旧时期；测试已知冲突区间是否必
+      须能传入年代/版本。                        定不放行。
+P1    扩展类型与范围约束，显式维护组织—公司—校园—建筑—        Presenter、A cappella 保持正确范围；Fox 公司为
+      关联地点关系；仅在证据支持时补充有限本体关系。           实例级组织；校园照片不能未经绑定变成组织身份。
+P1    单色判定加入比例/分位数或饱和度信息，对压缩噪点设容        Carroll 的近灰度照片正确识别；同时保留真实小面
+      差；色相检测与文字类别检查覆盖错标情形。              积彩色标识的检测，用不同输入尺寸验证稳定性。
+P1    为不确定且有价值的图触发定向二次看图，问题仅围绕角色        二次检查有明确问题、证据与调用成本；原图内容能
+      归属、OCR 或明显矛盾；同时分离“准入首因”和“全部       追溯，不能仅通过更长解释变成放行。
+      质量问题”。
+P2    建立人工标注的小型分层真值集，记录用途、主体关系、时        分别报告误放、误拦、待确认比例、观察正确率、类
+      期与细节权限，再分层扩大样本。                   型覆盖、耗时/缓存/重试成本；有基线与单变量对
+                                        照。
+
+
+
+建议先校准用途选择、原子观察和时间语义，再讨论提高通过率。否则只放宽准入会把结构化但含义错误的细
+节送入后续任务。以上仅为分析建议，本报告没有实施这些新改动。
+
+
+
+
+                                                                         第 33 页
+MMKGC｜图片素材审核分析｜2026-12-15
+
+
+
+
+附录 A. 运行与复核记录
+样本目录：outputs/reference_asset_review_v6_mixed_20261215_205624
+
+本批次选取 7 个实体、8 张图（同一 Fox 实体包括片场与标志）。原采集检查点未被覆盖，实测数据写入独立
+输出目录。保留 v5 baseline、初始与最终代码快照、模型任务缓存、失败记录、最终实体 JSON 及汇总校
+验。
+
+记录                                解释
+
+首次持久化运行                           2026-12-15 21:00:15—21:11:27，exit=1；莫斯科盲观察遇到约 85 秒客户端期限后的 HTTP
+                                  504。
+
+延长客户端等待后的继续运行                     2026-12-15 21:17:41—21:25:52，exit=0；客户端 timeout 调至 180 秒，并利用已存在的有
+                                  效缓存。失败不计作图片语义拒绝。
+
+时间口径                              summary.review_seconds=487.4829 秒是最后一轮记录，包含缓存复用及程序处理，不是
+                                  所有尝试的总推理成本；不能和全过程墙钟时间等同。
+
+缓存口径                              最终有 23 份任务缓存（7 来源+8 盲观察+8 用途）；因失败、纠正、重跑，实际请求次数不
+                                  能仅按 23 推算。
+
+最终校验                              7 实体完成、8 资产通过签名/哈希/权限核对；全部 allowed_details 为空；原采集检查点哈
+                                  希未变。
+
+此前代码验证                            与审核修改相关的 87 项测试通过。这不等于 87 张图像经人工确认；本报告编制没有再次跑
+                                  模型审核。
+
+
+
+文件/目录                                                      复核用途
+
+report_materials.json（与报告同目录）                              报告冻结材料；包含每例来源证据、v5/v6 结果、原始元
+                                                           数据及图像像素摘要。
+
+assets/case-01.png 至 case-08.png                           模型实际输入预览，供人工对照；HTML 版已内嵌这些图
+                                                           像。
+outputs/reference_asset_review_v6_mixed_20261215_205624/   最终逐实体、逐资产审核和模型调用记录。
+entities/
+outputs/reference_asset_review_v6_mixed_20261215_205624/   v5 保存记录，用于变化定位。
+baseline/entities/
+outputs/reference_asset_review_v6_mixed_20261215_205624/   成功任务缓存、原始响应和历史失败。
+review_cache/、review_history/
+outputs/reference_asset_review_v6_mixed_20261215_205624/   首次持久化状态与执行日志。
+run_attempts/、worker.log
+outputs/reference_asset_review_v6_mixed_20261215_205624/   实际完成审核对应的最终代码快照。
+code_snapshot_final/
+outputs/reference_asset_review_v6_mixed_20261215_205624/   程序复核和逐图前后差异；汇总是派生信息，争议时核对
+validation.json、comparison.json                            实体原始记录。
+
+
+
+
+                                                                                                第 34 页
+MMKGC｜图片素材审核分析｜2026-12-15
+
+
+
+
+附录 B. 源码定位与实现指纹
+源码                                            关键内容
+
+mmkgc/reference_assets/service.py             P646 对齐、媒体属性采集、ATTRIBUTE_PROPERTIES 和
+                                              下载记录。
+mmkgc/reference_assets/review.py              source_evidence/source_schema、三任务请求、图像准备、
+                                              引用验证、缓存和最终组装。
+mmkgc/reference_assets/policy.py              constrain_source、temporal_evidence_groups、pixel_color_
+                                              mode、material_decision、detail_permissions。
+mmkgc/reference_assets/report.py              独立素材清单与预览报告，不授予自动生成权限。
+
+
+
+冻结实现 SHA-256（code_snapshot_final 与报告编制时源码核对）：
+
+review.py
+084e92a209edbe9bf6e63dedb1bff1b099fd17d9d0c9c59427cf482858be60c1
+
+policy.py
+cf808a8272a8e4888395a1800bcd6d7e5322a1d13367c16b2bb219f39594617c
+
+report.py
+11e485f7f61a98db4096b837ea125ec3d15648afd2a4c6362fb4ff77b7a0bfd8
+
+service.py
+f9e2099c9b122539c8308ea004e8232a54e8f16bcdf1499dcd29f2131f6dac8f
+
+client.py
+90bf35cfb9d460874ff1d85ae7d214582c85d502bdc98bc18b3af4d4738197a3
+
+人工分析与模型结论的边界：本报告中带“分析备注”“建议”的内容用于帮助你判断审核设计，不写回图像
+权限。图片是否进入某次具体任务，仍需结合主体、年代、用途和最终细节权限逐项确定。
+
+
+
+
+                                                                                               第 35 页
+

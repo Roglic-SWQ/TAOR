@@ -1,0 +1,34 @@
+{
+  "cases": 8,
+  "observations": 57,
+  "requested_permissions": {
+    "allow": 56,
+    "forbid": 1
+  },
+  "effective_permissions": {
+    "context_required": 55,
+    "forbid": 2
+  },
+  "embedded_images": 8,
+  "pdf_pages": 35,
+  "all_observations_and_model_reasons_in_word": true,
+  "review_source_code_unchanged_since_materials_snapshot": true,
+  "artifacts": {
+    ".docx": {
+      "bytes": 5944739,
+      "sha256": "46b42ef168512ef4b8c0aefa79927c53716543173ebf61db5bcdb9578ce2f4bf"
+    },
+    ".pdf": {
+      "bytes": 1601541,
+      "sha256": "d68bf08f7f55946fcf2b6cf5646d04f9efe927612c18b57e05df0888fafbd7ae"
+    },
+    ".html": {
+      "bytes": 8281429,
+      "sha256": "808ada70f10b0d1e4b92bef6b98ae7548b39bddccd7ca32e88040657782d86b4"
+    },
+    ".md": {
+      "bytes": 86283,
+      "sha256": "7e8673611a3f641bce5e5aed8de10ee8f60fa97cbfd06604d990bce708773e9f"
+    }
+  }
+}

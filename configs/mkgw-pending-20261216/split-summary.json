@@ -1,0 +1,39 @@
+{
+  "created_at": "2026-12-16T17:20:38.074032+08:00",
+  "source_job": "mkgw_image_stage03_3img_20261216_104321",
+  "source_updated_at": "2026-12-16T07:23:57+00:00",
+  "source_entity_count": 5699,
+  "source_counts": {
+    "generated": 129,
+    "failed": 16,
+    "interrupted": 1,
+    "pending": 5553
+  },
+  "source_manifest_sha256": "b7950e92520c6f88ec28c8225105b5b568a7eee52535b3fe790fa3125ed303fd",
+  "source_progress_sha256": "5430bc96501c1163fe6ab069edafa955f179f8f307c7545f711236bfabc847d0",
+  "pending_count": 5553,
+  "selection": "checkpoint_status_exactly_pending",
+  "order": "source_manifest_order",
+  "overlap_count": 0,
+  "parts": [
+    {
+      "part": 1,
+      "manifest": "part1-3000.json",
+      "count": 3000,
+      "sha256": "714664afeac939995117e18e965365509c3f4790cdc623de7c4633d79cff1e91",
+      "first_entity": "Q515880",
+      "last_entity": "Q3761475"
+    },
+    {
+      "part": 2,
+      "manifest": "part2-2553.json",
+      "count": 2553,
+      "sha256": "047a6e8f4e77404cc47002665ed285e0b4344aa63b89cd9baaa70ae137911b99",
+      "first_entity": "Q7559539",
+      "last_entity": "Q7763124"
+    }
+  ],
+  "excluded_count": 146,
+  "excluded_manifest": "excluded-entities.json",
+  "excluded_sha256": "8f496fdd46ddb74c0ed467751c7a5c6365a4f6efb2ca459bdb5ddf273404efaa"
+}

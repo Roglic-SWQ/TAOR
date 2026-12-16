@@ -113,9 +113,9 @@ def source_evidence(row, asset=None):
 
 
 def source_schema(evidence):
-    local_ids = [row["id"] for row in evidence if row["kind"].startswith("local_")]
+    local_ids = [row["id"] for row in evidence if row["kind"] == "local_description"]
     semantic_ids = [row["id"] for row in evidence if row["kind"] in
-                    {"wikidata_label", "wikidata_alias", "wikidata_description", "wikidata_type"}]
+                    {"wikidata_description", "wikidata_type"}]
     return obj({"status": choices(("pass", "uncertain", "reject")), "entity_family": {**choices(FAMILIES),
                 "description": "person=one human, occupation=profession/role, work=one named work, object_class=class of things, abstract_concept=genre/form"},
                 "entity_scope": choices(SCOPES),
@@ -185,7 +185,7 @@ def validation_message(exc):
 
 
 def normalize_lists(value):
-    """Collapse exact duplicate strings only; never drop unknown IDs or shorten text."""
+    """Deduplicate strings and collect explicitly selected source IDs without inventing evidence."""
     result, changes = deepcopy(value), []
     if isinstance(result, dict):
         for name, items in result.items():
@@ -194,6 +194,13 @@ def normalize_lists(value):
                 if unique != items:
                     result[name] = unique
                     changes.append(name + ": exact duplicates removed")
+        file_ids, subject_ids = result.get("evidence_ids"), result.get("subject_evidence_ids")
+        if (isinstance(file_ids, list) and isinstance(subject_ids, list)
+                and all(isinstance(item, str) for item in file_ids + subject_ids)):
+            combined = list(dict.fromkeys(file_ids + subject_ids))
+            if combined != file_ids:
+                result["evidence_ids"] = combined
+                changes.append("evidence_ids: included explicitly selected subject citations")
     return result, changes
 
 

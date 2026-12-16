@@ -1690,6 +1690,9 @@ class QwenLocalSemanticStagePlanner(StrictJsonStagePlanner):
             if prompt_payload.get("repair_kind"):
                 count = len(prompt_payload.get("fields_to_replace", []))
                 request_body["max_tokens"] = min(request_body["max_tokens"], max(512, 256 + 256 * count))
+        stream_source = local_qwen and prompt_payload.get("schema") in SOURCE_SCHEMAS
+        if stream_source:
+            request_body.update(stream=True, stream_options={"include_usage": True})
         if prompt_payload.get("schema") in {IDENTITY_SCHEMA, SEMANTIC_IDENTITY_SCHEMA}:
             request_body["messages"][0]["content"] = (
                 "Extract the fixed target's identity from only the supplied original source. "
@@ -1773,7 +1776,11 @@ class QwenLocalSemanticStagePlanner(StrictJsonStagePlanner):
             started = time.perf_counter()
             try:
                 with request.urlopen(req, timeout=timeout) as response:
-                    response_json = json.loads(response.read().decode("utf-8"))
+                    if stream_source:
+                        from mmkgc.adapters.source_stream import read_source_completion
+                        response_json = read_source_completion(response, deadline=deadline, event=event)
+                    else:
+                        response_json = json.loads(response.read().decode("utf-8"))
                 if event is not None:
                     event.update(status="received", usage=response_json.get("usage", {}),
                                  model_reported=response_json.get("model"),
